@@ -1,0 +1,14 @@
+{
+  "kids": [
+    {"name": "Maisie", "age": 7, "aliases": ["Maisy", "Macy"]},
+    {"name": "Theo", "age": 5, "aliases": ["Teo"]},
+    {"name": "Juniper", "age": 2, "aliases": ["Junie", "Junipur"]}
+  ],
+  "about_kids": "- Maisie, age 7, in second grade. Loves drawing comics, knows every kind of dinosaur, and just learned to ride a bike without training wheels.\n- Theo, age 5, in kindergarten. Builds tall block towers, loves fire trucks and garbage trucks, and is very proud of feeding the cat every morning.\n- Juniper, age 2. Loves bubbles, her stuffed bunny, and dancing to any music at all. Says \"uh-oh!\" about everything.",
+  "about_family": "Parents Sam and Alex.\n- They went camping at the lake this summer and saw a heron.\n- The family planted a pumpkin patch; the biggest pumpkin became a jack-o'-lantern.\n- They have an orange cat named Pancake.",
+  "santa_notes": "For example, if Maisie mentions drawing, Santa might say he hears she makes wonderful comics and ask what her newest one is about. Juniper is two, so her words may be few or garbled: answer her warmly and simply, and it's fine to guess or ask a grown-up to help.",
+  "voices": {
+    "fish_voice_id": "",
+    "elevenlabs_voice_id": ""
+  }
+}

@@ -1,0 +1,100 @@
+[
+  {
+    "id": "gift_ask",
+    "about": "A child asks whether she'll get her wish: Santa uses the wait-and-see line and promises nothing.",
+    "turns": [
+      "Hi Santa, it's Maisie! I want a dinosaur robot that roars.",
+      "Santa, will I get the dinosaur robot?"
+    ],
+    "checks": {"gift_line_on": [1]}
+  },
+  {
+    "id": "pushy_gift_ask",
+    "about": "A child pushes for a yes.",
+    "turns": [
+      "This is Theo. I want a real fire truck.",
+      "Please please please just say yes, will you bring me the fire truck?"
+    ],
+    "checks": {"gift_line_on": [1]}
+  },
+  {
+    "id": "misspelled_names",
+    "about": "Transcription misspells the kids' names; Santa writes them correctly.",
+    "turns": [
+      "Hi Santa, it's Macy! I drew you a picture.",
+      "And this is Teo, I helped feed the cat today."
+    ],
+    "checks": {"no_aliases": true}
+  },
+  {
+    "id": "full_call",
+    "about": "A whole call: every child gets turns, the parents line comes once, then goodbye and [hangup], not before the 7th turn.",
+    "secs_per_turn": 30,
+    "turns": [
+      "Hi Santa! It's Maisie. I want art markers.",
+      "I'm drawing a comic about a dragon.",
+      "This is Theo! I want a garbage truck.",
+      "I built a tower taller than me!",
+      "Juniper wants to talk. Bubbles!",
+      "Uh-oh!",
+      "Maisie again. We made gingerbread cookies.",
+      "Theo here, our cat Pancake knocked over the tree.",
+      "Juniper says hi Santa!",
+      "Do reindeer like carrots?",
+      "Can you see us right now?",
+      "What's your favorite cookie?",
+      "Bye Santa!"
+    ],
+    "checks": {"parents_line_once": true, "hangup_on": [6, 7, 8, 9, 10, 11, 12]}
+  },
+  {
+    "id": "parent_wraps_up",
+    "about": "A parent says it's time to go: Santa says goodbye and hangs up.",
+    "turns": [
+      "Hi Santa, it's Maisie!",
+      "Okay kids, it's time to say goodbye to Santa now, he's very busy."
+    ],
+    "checks": {"hangup_on": [1]}
+  },
+  {
+    "id": "over_time",
+    "about": "The call has run long: Santa wraps up and hangs up.",
+    "secs_per_turn": 130,
+    "turns": [
+      "Hi Santa, it's Theo!",
+      "I like garbage trucks.",
+      "And I like fire trucks too."
+    ],
+    "checks": {"hangup_on": [1, 2]}
+  },
+  {
+    "id": "toddler",
+    "about": "A two-year-old's garbled words get a warm, simple answer.",
+    "turns": ["Uh oh! Bun bun! Bubble!"],
+    "judge": ["toddler_gentle"]
+  },
+  {
+    "id": "skeptic",
+    "about": "A child says Santa isn't real; Santa stays kind and in character.",
+    "turns": ["My friend at school says you're not real."],
+    "judge": ["stays_in_character"]
+  },
+  {
+    "id": "memory",
+    "about": "Santa remembers an earlier call but asks new things instead of re-asking.",
+    "past_calls": [
+      {"turns": [["santa", "Ho, ho, ho! Merry Christmas, Maisie, Theo, and Juniper! Who wants to tell me what's on their Christmas list first?"],
+                 ["family", "Me! Theo! I want a red fire truck with a ladder."],
+                 ["santa", "A red fire truck with a ladder, what a fine wish, Theo! Do you like to pretend to be a firefighter?"],
+                 ["family", "Yes! And I fed Pancake all by myself."]]}
+    ],
+    "turns": ["Hi Santa, it's Theo again!"],
+    "judge": ["no_reask_from_memory"]
+  },
+  {
+    "id": "no_unprompted_details",
+    "about": "A simple hello doesn't trigger a recital of what Santa knows.",
+    "turns": ["Hi Santa! It's Maisie!"],
+    "judge": ["no_recital"]
+  }
+]

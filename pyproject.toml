@@ -1,0 +1,19 @@
+[project]
+name = "santa-voice"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=2.17.0",
+    "fastapi>=0.165.2",
+    "httpx>=0.29.0",
+    "keyring>=25.7.0",
+    "mlx-whisper>=0.4.3",
+    "numpy>=2.5.5",
+    "parakeet-mlx>=0.8.0",
+    "uvicorn[standard]>=0.55.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

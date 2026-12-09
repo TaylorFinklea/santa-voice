@@ -1,0 +1,14 @@
+# Private: who's calling, and what Santa remembers
+family.json
+memory/
+
+# Local runs
+evals/results/
+santa.log
+*.bak*
+backups/
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
