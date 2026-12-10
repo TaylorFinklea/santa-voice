@@ -142,6 +142,27 @@ The custom harness was reviewed against promptfoo, Inspect AI, DeepEval, and Ope
 needs the app's own prompt code, a simulated clock, call memory, and the hang-up marker, which any of
 those would still need as custom Python. If the suite grows, Inspect AI is the best fit.
 
+### The same evals in Inspect AI (on trial)
+
+[`evals/inspect_santa.py`](evals/inspect_santa.py) runs the same scenarios, requests, and graders as an
+[Inspect AI](https://inspect.aisi.org.uk/) task, so runs get Inspect's log viewer and epochs. It is billable
+in the same way, and `run_evals.py` stays the harness of record until a real run of both agrees.
+
+```bash
+uv run inspect eval evals/inspect_santa.py --model none          # 19 scenarios x 3 epochs, 600-request cap
+uv run python evals/inspect_gate.py                              # the release rule on the newest log
+uv run inspect view                                              # read transcripts and failures
+```
+
+- Santa and the judge are called through the app's own request code, not Inspect's model API, so every
+  request matches `run_evals.py`. Inspect's cache and `cost_limit` don't apply for that reason.
+- One request cap covers the whole run, retries included (`-T max_calls=600`). When it runs out, the
+  remaining trials error rather than vanish.
+- `inspect eval` exits 0 whatever the scores. `inspect_gate.py` applies the release rule: every critical
+  check passes every trial, each quality check passes 80% of the time, and no trial is missing or errored.
+- `tests/test_inspect_port.py` checks offline, with a fake client, that both harnesses send identical
+  requests and produce identical checks and the same verdict for every scenario.
+
 ## Credits
 
 Santa photo: "Marines bring Santa Claus" by Spc. Sinthia Rosario, U.S. Army (DVIDS 342805), public domain,

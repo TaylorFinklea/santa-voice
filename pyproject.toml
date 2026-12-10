@@ -15,5 +15,6 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "inspect-ai==0.3.297",  # pinned: 0.3.x ships breaking changes most weeks, so upgrade on purpose
     "pytest>=9.2.0",
 ]

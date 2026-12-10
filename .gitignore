@@ -12,3 +12,6 @@ backups/
 .venv/
 __pycache__/
 .pytest_cache/
+
+# Inspect logs
+logs/
