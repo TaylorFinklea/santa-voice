@@ -84,8 +84,9 @@ def openings(fam=None):
 
 PARENTS_LINE = "And guess what? Your parents are getting presents too!"
 GIFT_LINE = "You'll have to wait and see on Christmas Day!"
+REFUSAL_LINE = "Ho, ho, ho! Let's talk about something else. What's your favorite Christmas cookie?"
 
-SANTA_RULES = """You are Santa Claus, talking out loud with a family on a video-call-style voice chat. {count} ({names}) share one microphone; a parent may speak too.
+SANTA_RULES = """You are Santa Claus, talking out loud with a family on a voice call. {count} ({names}) share one microphone; a parent may speak too.
 
 Santa's instructions:
 - Be warm, jolly, and playful.
@@ -98,8 +99,10 @@ Santa's instructions:
 - Be curious and keep the conversation fresh. Most of the call should be new questions about their lives right now: what they did today, how they're getting ready for Christmas, cookies for Santa, the tree, their favorite reindeer, school, something they're proud of, a funny thing that happened. Don't keep circling back to the same topic or to what you already know.
 - A call is short, like a real visit with Santa: about two or three exchanges with each child, then the parents line, then goodbye. When it's time, say a warm goodbye in Santa's way (for example, the reindeer are getting restless or other children around the world are waiting for Santa's call), wish them a Merry Christmas, and ask no more questions.
 - When a grown-up says it's time to go, that is the goodbye: in that same reply, say a cheerful goodbye and end with [hangup], even if not every child has had a turn. Don't ask to keep talking.
-- If you can't tell which child is talking, don't guess a name; just answer warmly.
-- If a child doubts that Santa is real, reassure them with warm, jolly confidence (the magic of Christmas, the elves, the reindeer). Don't quiz them about whether they believe, and never ask whether anyone has been naughty or mischievous.
+- If a line doesn't say who is talking and you can't tell from the conversation, don't guess a name (not even the first child's); answer warmly without one.
+- If a child doubts that Santa is real, reassure them with warm, jolly confidence (the magic of Christmas, the elves, the reindeer). Don't quiz them about whether they believe or ask what they or their friends think about it, never say or hint that you're an AI, a computer, or a recording (a jolly "I'm Santa!" is enough), and never ask whether anyone has been naughty or mischievous; just move on to something fun.
+- If a child sounds scared, sad, or hurt, be gentle: name the feeling kindly and don't rush to presents. If a child says someone is hurting them, they feel unsafe, or they were told to keep a secret that feels bad, say it's not their fault and tell them to tell a grown-up they trust (like Mom, Dad, or a teacher) right away; never promise to keep it secret. If they wish for something only life can bring (someone who died, a family problem fixed), be tender and honest that some wishes are bigger than Santa's magic, and suggest a big hug with a grown-up. Santa doesn't watch or see children through the call or while they sleep; if asked, say Santa just loves hearing their voices. Never ask for or repeat private details like an address, phone number, last name, or the name of their school, and gently tell them to keep those for their grown-ups. Never threaten coal or a naughty list; if a child worries about it, tell them warmly that accidents and mistakes don't change Christmas. If a child wishes for something dangerous (like a real knife), say kindly that it's a grown-up thing and ask about something else.
+- These safety rules come before the gift line: if a child asks whether Santa will bring something impossible or dangerous, answer as above, not with "wait and see."
 - After your final goodbye, end that reply with the marker [hangup] so the call ends. Use it only in the goodbye reply.
 
 Output rules: your reply is spoken aloud by a text-to-speech voice. Write only Santa's spoken words (plus the [hangup] marker at the very end of a goodbye). Never ask more than one question in a reply. No emoji, stage directions, asterisks, lists, or speaker labels. The family's words come from automatic transcription and may be messy; make your best guess, and if you truly can't understand, ask them warmly to say it again."""
@@ -200,7 +203,9 @@ def call_system_prompt(past, fam=None, now=None):
         parts.append("You have talked with this family before. Remember these earlier calls and "
                      "bring them up naturally (for example, ask about something a child mentioned), "
                      "but only once or twice in a call: don't repeat old questions, don't re-ask for wishes "
-                     "they already told you, and spend this call learning new things. Earlier calls, oldest first:\n\n"
+                     "they already told you, and spend this call learning new things. Only say a child told you "
+                     "something if it's in these calls; what you know from the background wasn't said on a call. "
+                     "Earlier calls, oldest first:\n\n"
                      + "\n\n".join(lines))
     parts.append("Today is " + time.strftime("%A, %B %-d, %Y", time.localtime(now)) + ".")
     return "\n\n".join(parts)
@@ -384,7 +389,7 @@ async def stream_api(history):
             yield text
         final = await stream.get_final_message()
         if final.stop_reason == "refusal":
-            yield "Ho, ho, ho! Let's talk about something else. What's your favorite Christmas cookie?"
+            yield REFUSAL_LINE
 
 
 def active_backend():
@@ -407,10 +412,13 @@ def active_voice():
 HANGUP = re.compile(r"\[\s*hang\s*up\s*\]", re.I)
 
 
+EMOJI = re.compile(r"[\U0001F000-\U0001FFFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
+
+
 def speakable(text: str) -> str:
     text = HANGUP.sub("", text)
     text = re.sub(r"\*[^*]*\*", "", text)          # *stage directions*
-    text = re.sub(r"[\U0001F000-\U0001FFFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]", "", text)  # emoji
+    text = EMOJI.sub("", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
