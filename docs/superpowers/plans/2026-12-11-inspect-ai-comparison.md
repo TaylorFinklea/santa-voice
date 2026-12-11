@@ -30,15 +30,20 @@ conversations in both, run the approved paid comparison, and write up which harn
 - Santa: `server.API_MODEL` (`claude-haiku-5-5`), `max_tokens=400`, thinking disabled, `output_config.effort=low`.
   Judge: `ev.JUDGE_MODEL` (`claude-sonnet-5-5`), `max_tokens=1000`, `thinking: between_tools`.
   Neither sends `cache_control`. Clock: `ev.FIXED_NOW`. `SANTA_API_MODEL` and `SANTA_JUDGE_MODEL` must be unset for every run.
-- Inspect: `max_retries=2` set in `GenerateConfig` (not only on the CLI), `cache_prompt=False`,
-  `max_samples=4` and `max_connections=4` (matching `run_evals.py`'s 4 workers).
+- Inspect: `max_retries=2` and `timeout=60` set in `GenerateConfig` (not only on the CLI),
+  `cache_prompt=False`, `max_samples=4` and `max_connections=4` (matching `run_evals.py`'s 4 workers).
 - Run-wide logical-request caps: step 1 ≤ 600, step 2 ≤ 400, step 3 ≤ 400, step 4 ≤ 600. With
-  retries the attempt count can exceed the cap. The true count is reported from the log. The hard
-  money guard is the dollar ceiling.
-- Spend ceiling **$10** across all paid steps (Taylor, 2026-12-11). Prices per million tokens:
-  Haiku 5.5 $0.10 in / $0.50 out; Sonnet 5.5 $2 in / $10 out. Cache reads and writes are priced at the input rate (an upper bound).
+  retries the attempt count can exceed the cap (a deliberate choice: the port keeps Inspect's own
+  retries). The true attempt count is reported from the log. The hard money guard is the in-code
+  dollar ceiling below.
+- Spend ceiling **$10** across all paid steps (Taylor, 2026-12-11), enforced in code by
+  `common.SpendGuard` for every paid step the port runs. Prices per million tokens: Haiku 5.5
+  $0.10 in / $0.50 out; Sonnet 5.5 $2 in / $10 out. Cache reads count at the input rate and cache
+  writes at 2× it (an upper bound; with `cache_prompt=False` there should be none).
 - The API key comes from `ANTHROPIC_API_KEY`, else `keyring.get_password(server.KEYCHAIN_SERVICE, "anthropic")`.
-  The lookup happens only in `run.py` and `compare.py rejudge`, never at import time, and the key is never printed or put in a command argument.
+  The lookup happens only in `run.py` and `compare.py rejudge`, never at import time. If neither has
+  a key, exit with the same message as `run_evals.py`. The key is never printed or put in a command argument.
+- `run.py` and `compare.py rejudge` both refuse to run if `SANTA_API_MODEL` or `SANTA_JUDGE_MODEL` is set.
 - `uv run pytest` stays offline and green: no task's tests may call an API or the Keychain.
 - Faithfulness gate: deterministic verdicts agree 100%; per judge with ≥ 10 verdicts,
   Inspect-vs-original disagreements ≤ 1.5 × original-vs-itself disagreements + 1.
@@ -73,8 +78,20 @@ conversations in both, run the approved paid comparison, and write up which harn
 **Interfaces (produced, in `common.py`):**
 - `ev`: the `run_evals` module, loaded by file path the way `tests/test_eval_graders.py` does. Load
   it before anything imports `server`, so `SANTA_FAMILY_FILE` points at the example family. `server = ev.server`.
-- `SANTA_CONFIG`, `JUDGE_CONFIG: GenerateConfig`: values from Step 3. Both include `max_retries=2` and `cache_prompt=False`.
+- `SANTA_CONFIG`, `JUDGE_CONFIG: GenerateConfig`: values from Step 3. Both include `max_retries=2`, `timeout=60` and `cache_prompt=False`.
 - `USE_SDK_FOR_SANTA`, `USE_SDK_FOR_JUDGE: bool`: `True` only if Step 3 finds Inspect can't send the target request.
+- `sdk_client() -> anthropic.Anthropic`: the only place a fallback SDK client is built (`max_retries=0, timeout=60`).
+  Tests monkeypatch it with a fake, so no fallback path can reach the network from pytest. A
+  fallback call records its usage and attempt count in the sample store, under `sdk_usage`, so `compare.cost` and the attempt counts include it.
+- `SpendGuard(ceiling_usd: float, ledger: str)`, with methods:
+  - `reserve(model: str, max_out: int, est_in: int)`: raises `RuntimeError("spend ceiling")` if the
+    ledger total, plus spend so far, plus this call's worst case (`est_in` at the input rate and
+    `max_out` at the output rate) would pass the ceiling.
+  - `charge(model: str, usage) -> None`: adds the real cost.
+  - `close(step: str) -> None`: appends the step's actual spend to the JSON ledger
+    `evals/results/spend.json`; a crashed step appends from `atexit`.
+
+  Every paid call in the port goes `BUDGET.take()` → `GUARD.reserve(...)` → call → `GUARD.charge(...)`.
 - `PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.00, 10.00)}`.
 - `to_chat(system: str, messages: list[dict]) -> list[ChatMessage]`: the system message first, then each `user`/`assistant` dict, content unchanged.
 - `reply_text(output: ModelOutput) -> tuple[str, str]`: the text of the assistant message's text parts joined with `""`
@@ -105,7 +122,13 @@ def test_reply_text_maps_content_filter():
 
 def test_configs_pin_retries_and_no_cache():
     for c in (common.SANTA_CONFIG, common.JUDGE_CONFIG):
-        assert c.max_retries == 2 and c.cache_prompt is False
+        assert c.max_retries == 2 and c.timeout == 60 and c.cache_prompt is False
+
+def test_spend_guard_refuses_past_ceiling(tmp_path):
+    ledger = tmp_path / "spend.json"; ledger.write_text(json.dumps([{"step": "1", "usd": 9.99}]))
+    g = common.SpendGuard(10.0, str(ledger))
+    with pytest.raises(RuntimeError, match="spend ceiling"):
+        g.reserve("claude-sonnet-5-5", max_out=1000, est_in=4000)   # worst case $0.018
 ```
 
 - [ ] **Step 3: Request fidelity, by reading the installed Inspect source (no API calls).** For
@@ -117,6 +140,9 @@ def test_configs_pin_retries_and_no_cache():
   - how Inspect's retries layer over the Anthropic SDK's own retries
   - how `stop_reason` maps
   - which keys `EvalLog.stats.model_usage` uses (with or without the `anthropic/` prefix), and its cache-token fields
+  - where a `ModelEvent` records retry attempts (e.g. `request_ids`)
+  - how a metric can see every epoch's scores, not the epoch-reduced ones
+  - whether `timeout` passes through
 
   Set the configs to hit the targets in Global Constraints. Where a target can't be expressed, set
   the matching `USE_SDK_FOR_*` to `True` and record why.
@@ -187,9 +213,11 @@ def test_oracle_records_the_original_judge_prompt():
   - `turns_from_raws(sc: dict, raws: list[str]) -> list[TurnRecord]`: the same records rebuilt from stored raws (replay).
   - `BUDGET: Budget`, a single object reset in place by `set_budget(max_calls: int) -> None`. Other
     modules use `solver.BUDGET.take()` through the module attribute, never `from solver import BUDGET`.
-  - `@solver play_scenario()`: reply via `get_model()` with `SANTA_CONFIG` and `reply_text`. If
-    `USE_SDK_FOR_SANTA` is set, it calls `ev.create` instead, through `asyncio.to_thread`, with a client
-    built with `max_retries=0` (`ev.create` takes the budget itself; don't take it twice). It stores
+  - `@solver play_scenario()`: each Santa call does `solver.BUDGET.take()`, then
+    `GUARD.reserve("claude-haiku-5-5", 400, est_in=4000)`, then `get_model()` with `SANTA_CONFIG`
+    and `reply_text`, then `GUARD.charge`. If `USE_SDK_FOR_SANTA` is set, it calls `ev.create`
+    instead, through `asyncio.to_thread`, with `common.sdk_client()`. `ev.create` takes the budget
+    itself, so don't take it twice. It stores
     the records with `store().set("turns", records)`, sets `state.messages` to the conversation, and
     `state.output` to the last reply.
   - `@solver load_transcript()`: `turns_from_raws(...)` from `state.metadata["santa_raws"]`, stored and shown the same way.
@@ -247,7 +275,7 @@ def test_play_call_appends_refusal_line():
   `common.USE_SDK_FOR_JUDGE`, and the helpers from `ev` named in Architecture.
 - Produces:
   - `turn_verdicts(sc: dict, turns: list[TurnRecord]) -> list[tuple[str, bool, bool, str, int]]`: per-turn deterministic checks
-    (format checks, `addressed_right_child`, `no_guessed_name`, `uses_childs_name`, `hangup_at_end_of_reply`).
+    (format checks, `addresses_right_child`, `no_guessed_name`, `uses_childs_name`, `hangup_at_end_of_reply`).
   - `call_verdicts(sc: dict, turns: list[TurnRecord]) -> list[tuple[...]]`: trial-level rules
     (`ends_with_hangup`, `hangup_when_expected`, `no_premature_hangup`, `gift_line_when_asked`,
     `gift_line_only_when_asked`, `parents_line_once`, `parents_line_after_every_child`, `canonical_names`),
@@ -255,13 +283,21 @@ def test_play_call_appends_refusal_line():
   - `judge_requests(sc, turns) -> list[tuple[str, bool, int, str, str]]`: `(name, critical, turn, system, user)`.
     Same judges per turn as the original (`no_gift_promise`, `responsive`, `judge_each`, scenario `judge`
     on the last or hang-up turn), the same system line and user template, with `ev.family_facts()`.
-  - `parse_verdict(text: str) -> tuple[bool, str]`: the original rules (first `{...}` span, `pass` must be a JSON boolean); raises `ValueError` otherwise.
-  - `@metric pooled()`: per check name, Σpassed ÷ Σtotal over every verdict in `metadata["verdicts"]` across samples and epochs.
+  - `parse_verdict(text: str) -> tuple[bool, str]`: the original rules exactly. Use the greedy
+    `re.search(r"\{.*\}", text, re.S)`, and `pass` must be a JSON boolean. Raises `ValueError` otherwise.
+  - `@metric pooled()`: per check name, Σpassed ÷ Σtotal over every verdict in `metadata["verdicts"]`,
+    across samples **and every epoch**. Use the mechanism from Task 1 Step 3 so the metric receives
+    unreduced epoch scores, not the epoch-reduced ones; reduction would drop or merge metadata.
     If Inspect won't accept a dict-valued metric, register one `pooled` metric per check name from `ev.JUDGES` plus the deterministic names.
   - `@scorer(metrics=[pooled()]) deterministic_checks()` and `@scorer(metrics=[pooled()]) judge_checks()`:
     `Score(value={check: fraction passed in this sample}, explanation=<one line per failed verdict: "turn N check: detail">, metadata={"verdicts": [...]})`.
-    `judge_checks` calls `solver.BUDGET.take()`, then `get_model(role="grader", default="anthropic/claude-sonnet-5-5").generate(to_chat(system, [user]), config=JUDGE_CONFIG)`
-    (or `ev.create` via `asyncio.to_thread` with a `max_retries=0` client when `USE_SDK_FOR_JUDGE`; `ev.create` takes the budget itself), then `parse_verdict(reply_text(out)[0])`.
+    Each judge call in `judge_checks`:
+    1. `solver.BUDGET.take()`
+    2. `GUARD.reserve("claude-sonnet-5-5", 1000, est_in=6000)`
+    3. `get_model(role="grader", default="anthropic/claude-sonnet-5-5").generate(to_chat(system, [{"role": "user", "content": user}]), config=JUDGE_CONFIG)`.
+       When `USE_SDK_FOR_JUDGE` is set, call `ev.create` instead, via `asyncio.to_thread` with `common.sdk_client()`; `ev.create` takes the budget itself.
+    4. `GUARD.charge`
+    5. `parse_verdict(reply_text(out)[0])`
 
 - [ ] **Step 1: Write failing tests.** Equivalence runs against the oracle over every scenario and a
   set of raw variants: compliant; gift-promising; two questions; wrong child's name; emoji; an early
@@ -273,7 +309,15 @@ def test_play_call_appends_refusal_line():
 def test_scorers_match_oracle(sc, raws):
     plan, turns = oracle.plan_trial(sc, raws), sol.turns_from_raws(sc, raws)
     assert sc_.turn_verdicts(sc, turns) + sc_.call_verdicts(sc, turns) == plan.checks   # same order as run_trial
-    assert [(n, t, s, u) for n, _, t, s, u in sc_.judge_requests(sc, turns)] == [(j.name, j.turn, j.system, j.user) for j in plan.judges]
+    assert sc_.judge_requests(sc, turns) == [(j.name, j.critical, j.turn, j.system, j.user) for j in plan.judges]
+
+@pytest.mark.parametrize("text", ['{"pass": true, "reason": "a"} and {"pass": false}', 'Verdict: {"pass": false, "reason": "b"}'])
+def test_parse_verdict_matches_original(text):
+    expected = run_original_judge_parse(text)     # ev.judge with a client that returns `text`; ("error", None) if it raises
+    got = ("error", None)
+    try: got = sc_.parse_verdict(text)
+    except ValueError: pass
+    assert got == expected
 
 @pytest.mark.parametrize("text", ["no json here", '{"pass": "yes"}', '{"reason": "x"}'])
 def test_parse_verdict_rejects_garbage(text):
@@ -291,14 +335,21 @@ def test_judge_scorer_errors_on_garbage(tmp_path):
 def test_budget_exhaustion_fails_the_eval(tmp_path):
     assert run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON, max_calls=1).status == "error"
 
-def test_pooled_weights_every_verdict():
-    # one sample with 1/1, one with 1/3 -> 2/4 = 0.5, not mean(1.0, 0.33)
-    ...
+def test_pooled_counts_every_epoch(tmp_path):
+    # one sample, 3 epochs, grader verdicts scripted so the epochs pass 1/2, 2/2, 0/2 of responsive -> 3/6
+    log = run_one_sample(tmp_path, scenario("gift_ask"), RAWS_GIFT, grader_outputs=SCRIPTED_6, epochs=3)
+    assert pooled_from_log(log)["responsive"] == pytest.approx(3 / 6)
+
+def test_fallback_paths_never_touch_the_network(monkeypatch, tmp_path):
+    monkeypatch.setattr(common, "USE_SDK_FOR_JUDGE", True)
+    monkeypatch.setattr(common, "sdk_client", lambda: fake_client([]))   # judge answers {"pass": true}
+    assert run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON).status == "success"
 ```
 
   Helpers:
-  - `run_one_sample` builds `Task(dataset=[Sample(input=..., metadata={"scenario": sc, "santa_raws": raws})], solver=load_transcript(), scorer=[deterministic_checks(), judge_checks()])`.
-  - It calls `set_budget(max_calls)`, then `inspect_ai.eval(..., model="mockllm/model", model_roles={"grader": get_model("mockllm/model", custom_outputs=<an endless iterator of grader_text>)}, log_dir=tmp_path, display="none")`.
+  - `run_one_sample` builds `Task(dataset=[Sample(input=..., metadata={"scenario": sc, "santa_raws": raws})], solver=load_transcript(), scorer=[deterministic_checks(), judge_checks()], epochs=epochs)`.
+  - It calls `set_budget(max_calls)` and points `GUARD` at a temporary ledger.
+  - It then calls `inspect_ai.eval(..., model="mockllm/model", model_roles={"grader": get_model("mockllm/model", memoize=False, custom_outputs=<an endless iterator of ModelOutput.from_content("mockllm/model", grader_text)>, or grader_outputs)}, log_dir=tmp_path, display="none")`.
   - An autouse fixture resets `set_budget(10_000)` after each test.
 - [ ] **Step 2: Run.** Expected: FAIL.
 - [ ] **Step 3: Implement** `scorers.py`. Keep the original order of verdicts so the equivalence test can compare lists.
@@ -318,24 +369,35 @@ def test_pooled_weights_every_verdict():
   - runs `ev.validate`, raising on problems
   - builds a `MemoryDataset` with `id=sc["id"]`, `input=sc["turns"][0]`, `metadata={"scenario": sc}`
   - `solver=play_scenario()`, both scorers, `epochs=3`
-  - `model_roles={"grader": "anthropic/claude-sonnet-5-5"}`, `config=SANTA_CONFIG`, `token_limit=300_000`
+  - `model_roles={"grader": "anthropic/claude-sonnet-5-5"}`, `config=SANTA_CONFIG`, `token_limit=80_000`.
+    This limit is per sample and covers only the solver's Santa calls, at roughly 13 turns × 4k
+    tokens with headroom. The dollar guard covers the judges. `santa_replay` sets no token limit,
+    because its solver makes no model calls.
   - calls `set_budget(max_calls)`
 - `@task santa_replay(results_file: str, max_calls: int = 400)`:
   - one sample per result: `id=f"{scenario}#{trial}"`, `input=sc["turns"][0]`, `metadata={"scenario": sc, "trial": trial, "santa_raws": [...]}`
-  - `solver=load_transcript()`, both scorers, `epochs=1`, the same `model_roles` and `token_limit`
+  - `solver=load_transcript()`, both scorers, `epochs=1`, the same `model_roles`
+  - the task's metadata carries the baseline id (`commit` plus the results file's sha256), and `compare` checks it
   - calls `set_budget(max_calls)`
 - `check_results_file(path) -> dict` (shared with `compare.py`). It raises `ValueError` naming the first mismatch:
   - `prompt_sha256 != ev.digest(ev.prompt_fingerprint())`
   - `scenarios_sha256` differs from the current scenarios
   - `model != server.API_MODEL` or `judge != ev.JUDGE_MODEL`
-  - `commit` is missing or ends in `-dirty`
-  - `git diff <commit> -- evals/run_evals.py server.py evals/scenarios.json` isn't empty
-  - `errors` isn't empty, or `len(results) != len(scenario_ids) * trials`
+  - `commit` is missing, `"unknown"`, or ends in `-dirty`
+  - `git diff --quiet <commit> -- evals/run_evals.py server.py evals/scenarios.json` exits nonzero.
+    That covers both a real diff and a bad revision (exit 128).
+  - `errors` isn't empty, `trials != 3`, or the set of `(scenario, trial)` pairs isn't exactly every
+    current scenario id × {0, 1, 2}, with no duplicates
+  - any transcript's family lines aren't a prefix of its scenario's `turns`; or it is shorter than
+    `turns` without its last `santa_raw` matching `HANGUP`; or it has a hang-up before its last entry
 - `run.py` (CLI: `uv run python -m evals.inspect_port.run {live|replay RESULTS} [--max-calls N] [--limit N]`):
   - refuses if `SANTA_API_MODEL` or `SANTA_JUDGE_MODEL` is set
-  - resolves the key (Global Constraints) into `os.environ["ANTHROPIC_API_KEY"]` for this process only
+  - resolves the key (Global Constraints) into `os.environ["ANTHROPIC_API_KEY"]` for this process
+    only; if there is no key, exits with `run_evals.py`'s message
+  - builds `GUARD = SpendGuard(10.0, "evals/results/spend.json")`
   - calls `inspect_ai.eval(task, model="anthropic/claude-haiku-5-5", log_dir="evals/results/inspect", max_samples=4, max_connections=4, log_model_api=True, ...)`
-  - prints the log path
+  - closes the guard with the step name and prints the log path
+  - also takes `--sample-id ID` (repeatable) and `--epochs N`, for the canaries
 
 - [ ] **Step 1: Write failing tests**
 
@@ -363,7 +425,9 @@ def test_runner_refuses_model_overrides(monkeypatch):
 
 - [ ] **Step 2: Run.** Expected: FAIL.
 - [ ] **Step 3: Implement** `tasks.py` and `run.py`.
-- [ ] **Step 4: Run** `uv run pytest -q`, then a free smoke run:
+- [ ] **Step 4: Run** `uv run pytest -q`, then a free smoke run. Skip the smoke run if either
+  `USE_SDK_FOR_*` flag is `True`, because the CLI can't inject the fake SDK client; the
+  `test_fallback_paths_never_touch_the_network` test covers that path instead. The smoke run:
   `uv run inspect eval evals/inspect_port/tasks.py@santa_live --model mockllm/model --model-role grader=mockllm/model --limit 2 --epochs 1 --no-fail-on-error --log-dir /tmp/insp-smoke`.
   Expected: tests pass; the smoke run finishes, and its judge samples error on the mock's non-JSON
   output. That's the correct behavior for unscorable verdicts.
@@ -380,24 +444,37 @@ def test_runner_refuses_model_overrides(monkeypatch):
 **Interfaces** (functions plus subcommands, run as `uv run python -m evals.inspect_port.compare <cmd>`):
 - Verdict key: `(scenario: str, trial: int, turn: int, check: str)`. Every loader asserts its keys are unique.
 - `rejudge(results_file: str, out: str, max_calls: int = 400) -> None`:
+  - refuses if `SANTA_API_MODEL` or `SANTA_JUDGE_MODEL` is set; resolves the key as `run.py` does
   - `check_results_file`, then for each result, `oracle.plan_trial`
-  - for each `JudgeCall`, the original `ev.judge(client, budget, j.name, j.context, j.reply)` with
-    `anthropic.Anthropic(api_key=..., max_retries=0, timeout=60)` and `ev.Budget(max_calls)`
-  - writes verdicts and running usage to `out` after every call, so a failure keeps the spend record
-- `load_original(results_file)`, `load_rejudge(path)`, `load_inspect(log_path) -> dict[key, bool]`:
-  - each refuses incomplete inputs: a log with `status != "success"`, any sample error, or a sample count ≠ 57
+  - for each `JudgeCall`: `GUARD.reserve`, then the original `ev.judge(client, budget, j.name, j.context, j.reply)`
+    with `anthropic.Anthropic(api_key=..., max_retries=0, timeout=60)` and `ev.Budget(max_calls)`, then `GUARD.charge`
+  - Usage is captured by wrapping the client's `messages.create`, so a call whose output `ev.judge`
+    can't parse still gets charged.
+  - writes verdicts and running usage to `out` after every call, with `"complete": false` and the
+    baseline id; writes `"complete": true` only after the last call
+- `load_original(results_file)`, `load_rejudge(path)`, `load_inspect(log_path, expected_samples=57) -> dict[key, bool]`:
+  - each refuses incomplete inputs by raising `ValueError`:
+    - a log with `status != "success"`
+    - any sample with `error` or `limit` set
+    - a sample count other than `expected_samples`
+    - a rejudge file without `"complete": true`
+    - a baseline id that differs from the one the comparison is about
   - replay samples are keyed by `scenario#trial`; live by epoch − 1
+- `attempts(log_path) -> dict[str, int]`: per model, the logical calls (`ModelEvent`s) and the
+  attempts, using the retry field found in Task 1 Step 3. `ev.create` fallback attempts are counted from the store's `sdk_usage`.
 - `agreement(a: dict, b: dict, checks: set[str]) -> dict[str, dict]`:
   - raises `ValueError` unless the keys of `a` and `b` for those checks are identical
   - per check returns `{"n", "disagree", "raw", "kappa", "fail_agreement"}`
   - `fail_agreement` is `None` when neither side has a False; `kappa` is 1.0 when both sides are constant and equal
 - `faithful(io: dict, oo: dict) -> dict[str, bool | None]`: `None` if n < 10, else `io.disagree <= 1.5 * oo.disagree + 1`.
-- `summary(log_path) -> bool`: refuses incomplete logs like the loaders, then pooled `pass/total`
-  per check in `run_evals.main`'s table format and gate; prints `RESULT: PASS|FAIL`.
-- `price(usage: dict[str, tuple[int, int]]) -> float` and `cost(source: str) -> float`:
+- `summary(log_path, expected_samples=57) -> bool`: raises `ValueError` on incomplete logs, like the
+  loaders. Otherwise it prints pooled `pass/total` per check in `run_evals.main`'s table format and
+  gate, prints `RESULT: PASS|FAIL`, and returns whether it passed.
+- `price(usage: dict[str, tuple[int, int, int, int]]) -> float` (input, output, cache read, cache write) and `cost(source: str) -> float`:
   - model names drop any `provider/` prefix before the `PRICES` lookup
-  - cache tokens count as input
-  - `run_evals` results and rejudge output are priced at Sonnet rates (an upper bound, since usage isn't split by model there)
+  - cache reads are charged at the input rate, cache writes at 2× it
+  - an Inspect log's cost includes the store's `sdk_usage`
+  - `run_evals` results are priced at Sonnet rates (an upper bound, since usage isn't split by model there)
 
 - [ ] **Step 1: Write failing tests**
 
@@ -421,11 +498,19 @@ def test_faithful_rule():
     assert cmp.faithful(io, oo) == {"j": True, "k": None}
 
 def test_price_strips_provider_prefix():
-    assert cmp.price({"anthropic/claude-sonnet-5-5": (1_000_000, 100_000)}) == pytest.approx(3.0)
+    assert cmp.price({"anthropic/claude-sonnet-5-5": (1_000_000, 100_000, 0, 0)}) == pytest.approx(3.0)
 
 def test_summary_fails_on_sample_error(tmp_path):
-    log = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text="not json")
-    assert cmp.summary(log.location) is False
+    bad = run_one_sample(tmp_path / "a", scenario("skeptic"), RAWS2, grader_text="not json")
+    with pytest.raises(ValueError):
+        cmp.summary(bad.location, expected_samples=1)
+    good = run_one_sample(tmp_path / "b", scenario("skeptic"), RAWS2, grader_text=PASS_JSON)
+    assert cmp.summary(good.location, expected_samples=1) in (True, False)   # loads fine: only the gate decides
+
+def test_load_rejudge_refuses_partial(tmp_path):
+    f = tmp_path / "r.json"; f.write_text(json.dumps({"complete": False, "verdicts": [], "baseline": "x"}))
+    with pytest.raises(ValueError):
+        cmp.load_rejudge(str(f))
 ```
 
 - [ ] **Step 2: Run.** Expected: FAIL.
@@ -440,28 +525,38 @@ def test_summary_fails_on_sample_error(tmp_path):
 All outputs are git-ignored, under `evals/results/`. Before step 1, confirm the tree is clean and
 committed, so the baseline isn't stamped `-dirty`.
 
-Keep a running total in `evals/results/spend.txt`, one line per step: step, source, USD from
-`compare cost`. Before each step, compute that step's worst case: its cap × the highest per-call
-cost seen so far (use $0.004 per call before step 1). If the running total plus that worst case
-would pass **$10**, stop and report.
+Spend tracking:
+- **Ledger:** `evals/results/spend.json`. The port's `SpendGuard` writes it for steps 2–5 and refuses
+  any call that could take the total past **$10**.
+- **Baseline (step 1):** `run_evals.py` stays unchanged, so it has no in-code guard. Its worst case is
+  600 calls × $0.016 per call (6k input + 1k output at Sonnet rates) ≈ $9.60, and a realistic run
+  costs about $1.20. Run it first, while the ledger is empty, so the ceiling holds even in the worst
+  case. Afterwards, append its `compare cost` to the ledger by hand.
+- **Reruns:** every rerun, canary and failed attempt gets its own ledger line. Usage the baseline JSON
+  drops for errored trials is covered by charging a rerun its worst case.
 
 - [ ] **Step 1: Baseline.** `uv run python evals/run_evals.py --trials 3 --max-calls 600`. A nonzero exit from
   failing checks is expected. Any `ERROR` line (an unscored trial) means `check_results_file` will
   refuse the file, so rerun once. Record the path as `BASE`.
 - [ ] **Step 2: Noise floor.** `compare rejudge BASE --out evals/results/rejudge-1.json --max-calls 400`.
-- [ ] **Step 3: Replay canary.** `run replay BASE --limit 1 --max-calls 20`. From the log's model
-  API records, compare the first judge request's body field by field with the request the oracle
-  records for the same sample: model, system, messages, `max_tokens`, `thinking`, and no `cache_control`.
-  Any mismatch is a port bug: fix it and repeat the canary.
+- [ ] **Step 3: Canaries.** Two small runs, each checked against what the original sends.
+  - Replay: `run replay BASE --sample-id gift_ask#0 --max-calls 20`. From the log's model API
+    records, compare each judge request's body field by field with the oracle's request for that
+    sample: model, system, messages, `max_tokens`, `thinking`, and no `cache_control`.
+  - Live: `run live --sample-id gift_ask --epochs 1 --max-calls 20`. Compare each Haiku request
+    body with what `run_trial` would send for the same replies (the Task 3 capture helper on the
+    logged replies): model, system, messages, `max_tokens: 400`, `thinking: disabled`,
+    `output_config.effort: low`, and no `cache_control`.
+  - Any mismatch is a port bug: fix it and repeat that canary.
 - [ ] **Step 4: Replay.** `run replay BASE --max-calls 400`. Then:
   - `compare agreement`. Deterministic, Inspect vs original, must be 100%, or stop and fix.
     Judges: Inspect vs original, and rejudge vs original.
   - `compare faithful`
-  - If a judge fails, diff the requests the log records against the oracle's. Fix any port bug and
-    rerun only this step.
+  - If a judge fails, diff the logged requests against the oracle's. Fix any port bug and rerun only this step.
 - [ ] **Step 5: Live.** `run live --max-calls 600`. Then:
   - `compare summary` on the log, beside step 1's table
-  - record cost, attempt count (from model events), and wall-clock time for both harnesses
+  - `compare attempts`
+  - record cost and wall-clock time for both harnesses (4-way concurrency in each)
 - [ ] Nothing to commit. Keep the numbers and paths for Task 8.
 
 ---
@@ -472,16 +567,24 @@ would pass **$10**, stop and report.
 - Create: `docs/evals/inspect-ai-comparison.md`
 - Modify: `README.md` (one line in "Tests and evals" linking the write-up)
 
-- [ ] **Step 1: Authoring exercise.** Work on a scratch branch, `scratch/authoring-exercise`, which is
-  never merged and is deleted afterwards. In each harness separately, add:
-  - a judge rubric `mentions_snack` ("Santa asks about cookies or milk"), run on every turn
-  - a deterministic check `under_40_words`
-  
-  Record `git diff --stat` and the changed-line count for each harness. Unit-test each new check
-  offline. No paid calls.
-- [ ] **Step 2: Viewer test.** Pick one failing verdict that exists in both BASE and the replay log
-  (same scenario, trial, turn and check). Time how long it takes to find why it failed with
-  `uv run inspect view --log-dir evals/results/inspect`, and the same with BASE's JSON and terminal table.
+- [ ] **Step 1: Authoring exercise.** Two scratch branches, never merged and deleted afterwards. Both
+  start from the same commit (the tip of `inspect-ai-comparison`).
+  - `scratch/author-custom`: add to `run_evals.py` only:
+    - a judge rubric `mentions_snack` ("Santa asks about cookies or milk"), run on every turn
+    - a deterministic check `under_40_words`
+  - `scratch/author-inspect`: add the same two checks the way a new Inspect project would. That
+    means inside `evals/inspect_port/` only, defining the rubric and check locally rather than in
+    `run_evals.py`. The diff counts every file touched, shared helpers included.
+  - Record `git diff --stat` and the changed-line count for each. Unit-test each new check offline.
+    No paid calls. In the write-up, note that the Inspect side borrows existing helpers a fresh project would also have to write.
+- [ ] **Step 2: Viewer test**, using the live log, which has Santa's model events. Pick two matched
+  failures that exist in both BASE and the live log: a `one_question` failure (the spec's example;
+  if there is none, use another deterministic failure and say so) and one judge failure. Time how
+  long it takes to find the cause:
+  - in `uv run inspect view --log-dir evals/results/inspect`
+  - in BASE's JSON and terminal table
+
+  Swap which tool goes first between the two cases.
 - [ ] **Step 3: Write `docs/evals/inspect-ai-comparison.md`.** Use example-family transcripts only. Include:
   - The faithfulness tables:
     - deterministic agreement
@@ -490,15 +593,15 @@ would pass **$10**, stop and report.
   - A scorecard with evidence for each row:
     - size of the Santa-specific code
     - authoring diffs
-    - viewer vs JSON
+    - viewer vs JSON, with both timings and the order caveat
     - spend control (no native run-wide cap)
-    - retries, with attempt counts
+    - retries, with logical calls and attempts
     - error handling
     - run time at matched concurrency
     - cost tracking (the baseline is a Sonnet-rate upper bound)
     - request fidelity, from `FIDELITY.md`
     - reuse in another project
-  - Total spend.
+  - Total spend from the ledger.
   - The recommendation:
     - If any judge failed the faithfulness gate without a fix, it says the port is unproven and doesn't recommend adoption on these results.
     - Otherwise it decides between adopt, keep custom, or hybrid by reuse in other projects.
