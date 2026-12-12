@@ -119,7 +119,7 @@ def play_scenario():
             held = common.GUARD.reserve(str(model), max_out=400, est_in=4000)
             BUDGET.take()
             try:
-                out = await model.generate(to_chat(system, messages), config=common.SANTA_CONFIG)
+                out = await model.generate(to_chat(system, messages), config=common.SANTA_CONFIG, cache=False)
             except BaseException:
                 common.GUARD.release(held)
                 raise

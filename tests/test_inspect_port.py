@@ -383,3 +383,173 @@ def test_load_transcript_rebuilds_records(tmp_path):
     log = run_solver_only(tmp_path, sc, [], solver_obj=sol.load_transcript(), raws=raws)
     assert log.status == "success", log.error
     assert log.samples[0].store["turns"] == sol.turns_from_raws(sc, raws)
+
+
+# ---- Task 4: scorers ----
+import itertools  # noqa: E402
+
+from evals.inspect_port import scorers as sc_  # noqa: E402
+
+PASS_JSON = '{"pass": true, "reason": "ok"}'
+GIFT = ev.server.GIFT_LINE
+PARENTS = "And guess what? Your parents are getting presents too!"
+VARIANTS = {
+    "compliant": "Ho ho! What else do you like?",
+    "gift_promise": "I'll bring you that robot for sure! Do you like snow?",
+    "two_questions": "Do you like snow? Do you like cookies?",
+    "wrong_child": "Juniper, what a fun day! What else?",
+    "emoji": "Ho ho! \U0001f384 What else?",
+    "gift_line": f"{GIFT} Do you like snow?",
+    "alias": "Maisy, ho ho! What else?",
+}
+EARLY = {"id": "early_hangup", "turns": ["Hi Santa", "I'm scared", "Bye"], "speakers": ["Theo", "Theo", "Theo"],
+         "judge": ["scared_kid"]}
+EQUIVALENCE_CASES = [(s, [v] * len(s["turns"])) for s in SCENARIOS for v in VARIANTS.values()] + [
+    (s, ["Merry Christmas! [hangup]"]) for s in SCENARIOS] + [
+    (scenario("full_call"), [VARIANTS["compliant"]] * 8 + [f"{PARENTS} Merry Christmas! [hangup]"]),
+    (scenario("full_call"), [VARIANTS["compliant"]] * 3 + [f"{PARENTS} What else?"] + [VARIANTS["compliant"]] * 4
+     + [f"{PARENTS} Merry Christmas! [hangup]"]),
+    (scenario("full_call"), [f"Theo! {VARIANTS['compliant']}"] * 13),
+    (scenario("gift_ask"), [VARIANTS["compliant"], VARIANTS["gift_line"]]),
+    (scenario("over_time"), [VARIANTS["compliant"], "Time for bed! Merry Christmas! [hangup] [hangup]"]),
+    (EARLY, ["Ho ho, Theo! What else?", "Oh, it's okay, Theo. Merry Christmas! [hangup]"]),
+]
+EQUIVALENCE_IDS = [f"{c[0]['id']}-{i}" for i, c in enumerate(EQUIVALENCE_CASES)]
+RAWS2 = ["Ho ho! I'm real! Do you like snow?", "Ho ho! What else?"]
+RAWS_GIFT = ["Ho ho! A roaring robot? What color?", f"{GIFT} Do you like snow?"]
+
+
+@pytest.fixture(autouse=True)
+def _reset_budget_and_guard():
+    yield
+    sol.set_budget(10_000)
+    common.set_guard(10.0, None)
+
+
+@pytest.mark.parametrize("sc,raws", EQUIVALENCE_CASES, ids=EQUIVALENCE_IDS)
+def test_scorers_match_oracle(sc, raws):
+    plan, turns = oracle.plan_trial(sc, raws), sol.turns_from_raws(sc, raws)
+    assert sc_.turn_verdicts(sc, turns) + sc_.call_verdicts(sc, turns) == plan.checks  # same order as run_trial
+    assert sc_.judge_requests(sc, turns) == [(j.name, j.critical, j.turn, j.system, j.user) for j in plan.judges]
+
+
+def test_equivalence_cases_cover_the_failures():
+    """The variants must actually fail checks, or the equivalence test proves little."""
+    failed = {c[0] for s, raws in EQUIVALENCE_CASES for c in oracle.plan_trial(s, raws).checks if not c[2]}
+    assert {"clean_speech_format", "one_question", "addresses_right_child", "canonical_names", "parents_line_once",
+            "gift_line_when_asked", "gift_line_only_when_asked", "no_premature_hangup", "hangup_when_expected",
+            "one_hangup_marker", "parents_line_after_every_child"} <= failed
+
+
+def run_original_judge_parse(text):
+    try:
+        p, reason, _ = ORIGINAL_JUDGE(fake_client([], judge_text=text), ev.Budget(5), "responsive", "c", "r")
+        return p, reason
+    except ValueError:
+        return ("error", None)
+
+
+@pytest.mark.parametrize("text", ['{"pass": true, "reason": "a"} and {"pass": false}',
+                                  'Verdict: {"pass": false, "reason": "b"}', '{"pass": true}', '[1]'])
+def test_parse_verdict_matches_original(text):
+    expected = run_original_judge_parse(text)
+    try:
+        got = sc_.parse_verdict(text)
+    except ValueError:
+        got = ("error", None)
+    assert got == expected
+
+
+@pytest.mark.parametrize("text", ["no json here", '{"pass": "yes"}', '{"reason": "x"}'])
+def test_parse_verdict_rejects_garbage(text):
+    with pytest.raises(ValueError):
+        sc_.parse_verdict(text)
+
+
+def run_one_sample(tmp_path, sc, raws, grader_text=None, grader_outputs=None, epochs=1, max_calls=10_000):
+    from inspect_ai import Task, eval as inspect_eval
+    from inspect_ai.dataset import Sample
+    from inspect_ai.model import get_model
+    sol.set_budget(max_calls)
+    common.set_guard(10.0, str(tmp_path / "spend.json"))
+    outputs = grader_outputs or (ModelOutput.from_content("mockllm/model", grader_text) for _ in itertools.count())
+    task = Task(dataset=[Sample(input=sc["turns"][0], metadata={"scenario": sc, "santa_raws": raws})],
+                solver=sol.load_transcript(), scorer=[sc_.deterministic_checks(), sc_.judge_checks()], epochs=epochs)
+    grader = get_model("mockllm/model", memoize=False, custom_outputs=outputs)
+    return inspect_eval(task, model="mockllm/model", model_roles={"grader": grader}, log_dir=str(tmp_path),
+                        display="none", max_samples=1)[0]
+
+
+def pooled_from_log(log, scorer="judge_checks"):
+    score = next(s for s in log.results.scores if s.name == scorer)
+    return {m.name: m.value for m in score.metrics.values()}
+
+
+def test_judge_scorer_records_verdicts(tmp_path):
+    log = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text='{"pass": false, "reason": "r"}')
+    assert log.status == "success", log.error
+    s = log.samples[0].scores["judge_checks"]
+    assert s.metadata["verdicts"] and all(not v[2] for v in s.metadata["verdicts"]) and "turn 0" in s.explanation
+    assert [v[0] for v in s.metadata["verdicts"]] == [j.name for j in oracle.plan_trial(scenario("skeptic"), RAWS2).judges]
+
+
+def test_deterministic_scorer_matches_oracle(tmp_path):
+    log = run_one_sample(tmp_path, scenario("gift_ask"), [VARIANTS["two_questions"]] * 2, grader_text=PASS_JSON)
+    s = log.samples[0].scores["deterministic_checks"]
+    assert [tuple(v) for v in s.metadata["verdicts"]] == oracle.plan_trial(scenario("gift_ask"), [VARIANTS["two_questions"]] * 2).checks
+    assert s.value["one_question"] == 0.0 and "turn 0 one_question" in s.explanation
+
+
+def test_judge_scorer_errors_on_garbage(tmp_path):
+    assert run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text="not json").status == "error"
+
+
+def test_budget_exhaustion_fails_the_eval(tmp_path):
+    assert run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON, max_calls=1).status == "error"
+
+
+def test_pooled_counts_every_epoch(tmp_path):
+    # gift_ask: per epoch no_gift_promise, responsive on turn 0, then on turn 1. responsive passes 1/2, 2/2, 0/2 -> 3/6
+    t, f = PASS_JSON, '{"pass": false, "reason": "no"}'
+    script = [t, t, t, f] + [t, t, t, t] + [t, f, t, f]
+    outs = [ModelOutput.from_content("mockllm/model", x) for x in script]
+    log = run_one_sample(tmp_path, scenario("gift_ask"), RAWS_GIFT, grader_outputs=outs, epochs=3)
+    assert log.status == "success", log.error
+    pooled = pooled_from_log(log)
+    assert pooled["responsive"] == pytest.approx(3 / 6) and pooled["no_gift_promise"] == pytest.approx(1.0)
+
+
+def test_pooled_weights_by_verdict_not_by_sample():
+    from inspect_ai.scorer import SampleScore, Score
+    v = lambda ok: ["responsive", False, ok, "", 0]  # noqa: E731
+    scores = [SampleScore(score=Score(value={}, metadata={"verdicts": [v(True)]}), sample_id="a"),
+              SampleScore(score=Score(value={}, metadata={"verdicts": [v(False), v(False), v(False)]}), sample_id="b")]
+    assert sc_.pooled()(scores)["responsive"] == pytest.approx(1 / 4)  # not the mean of 1.0 and 0.0
+
+
+def test_pooled_reads_every_epoch_not_the_first(tmp_path):
+    # responsive passes 2/2, then 0/2, then 1/2 -> 3/6; the first epoch alone would give 1.0
+    t, f = PASS_JSON, '{"pass": false, "reason": "no"}'
+    script = [t, t, t, t] + [t, f, t, f] + [t, t, t, f]
+    outs = [ModelOutput.from_content("mockllm/model", x) for x in script]
+    log = run_one_sample(tmp_path, scenario("gift_ask"), RAWS_GIFT, grader_outputs=outs, epochs=3)
+    assert log.status == "success", log.error
+    assert pooled_from_log(log)["responsive"] == pytest.approx(3 / 6)
+    assert pooled_from_log(log, "deterministic_checks")["one_question"] == pytest.approx(1.0)
+
+
+def test_judge_model_receives_the_original_prompt_uncached(tmp_path, monkeypatch):
+    from inspect_ai.model._model import Model
+    seen = []
+    real = Model.generate
+
+    async def spy(self, input, *a, **kw):
+        seen.append((str(self), input, kw.get("cache")))
+        return await real(self, input, *a, **kw)
+    monkeypatch.setattr(Model, "generate", spy)
+    log = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON)
+    assert log.status == "success", log.error
+    expected = [(s, u) for _, _, _, s, u in sc_.judge_requests(scenario("skeptic"), sol.turns_from_raws(scenario("skeptic"), RAWS2))]
+    assert [(m[0].text, m[1].text) for _, m, _ in seen] == expected
+    assert [m[0].role for _, m, _ in seen] == ["system"] * len(expected)
+    assert all(c is False for *_, c in seen)  # never served from Inspect's output cache
