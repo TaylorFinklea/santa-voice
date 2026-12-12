@@ -144,7 +144,7 @@ class SpendGuard:
             self.closed = True
 
 
-GUARD = SpendGuard(10.0, None)
+GUARD = SpendGuard(0.0, None)  # refuses every paid call until run.py or compare sets the ceiling and ledger
 
 
 def set_guard(ceiling_usd: float, ledger: str | None, step: str | None = None) -> None:

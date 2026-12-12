@@ -1156,3 +1156,12 @@ def test_runner_builds_fresh_model_clients(monkeypatch, tmp_path):
     with pytest.raises(SystemExit):
         run.main(["live"])
     assert calls and seen == [False, False]  # a cached client could bypass the test's dead base URL
+
+
+def test_unconfigured_guard_refuses_any_paid_call():
+    """`inspect eval tasks.py` never calls set_guard: the default must refuse paid calls, not allow $10 unrecorded."""
+    code = ("from evals.inspect_port import common\n"
+            "common.GUARD.reserve('claude-sonnet-5-5', max_out=1000, est_in=6000)\n")
+    r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True,
+                       env={**os.environ, "PYTHONPATH": ROOT})
+    assert r.returncode != 0 and "spend ceiling" in r.stderr

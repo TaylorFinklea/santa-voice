@@ -27,7 +27,9 @@ source; the Task 7 canaries check them on real requests. Result: **no SDK fallba
 
 Other facts the plan relies on:
 
-- `ModelEvent.retries` and `ModelEvent.request_ids` record the attempts behind one logical call.
+- Each attempt writes its own `ModelEvent` (`_model.py` ~2183), and `ModelEvent.retries` is never filled in
+  0.3.297, so `compare.attempts()` counts events as attempts and derives logical calls from played turns
+  and judge verdicts. `request_ids` is filled on real calls (Task 7 canaries).
 - `ModelUsage` has `input_tokens`, `output_tokens`, `input_tokens_cache_read`, `input_tokens_cache_write`.
 - `EvalLog.stats.model_usage` is keyed by the provider-qualified name (`anthropic/claude-haiku-5-5`,
   `anthropic/claude-sonnet-5-5`; `_model.py` ~4395), so cost lookups strip the `provider/` prefix.

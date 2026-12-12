@@ -62,7 +62,8 @@ body matched what the original sends, field by field:
 - `effort: low` for Santa
 - no `cache_control`
 
-Inspect also sends `tools: []` and the system prompt as one text block. See
+Inspect also sends `tools: []`, the system prompt as one text block, and extra `anthropic-beta` headers
+(`thinking-binding-controls-2026-08-01` on every 5.5 request, plus the effort beta on Santa's). See
 [`evals/inspect_port/FIDELITY.md`](../../evals/inspect_port/FIDELITY.md).
 
 ## Live pass rates (noisy)
@@ -92,12 +93,12 @@ harnesses. They come from the same model and prompts, with three trials or three
 | Santa-specific code | 452 lines | 682 lines that run evals (common, solver, scorers, tasks, run) plus 495 lines of comparison-only code (compare, oracle). The port imports the original's helpers. | `wc -l` |
 | Adding a judge and a word-count check | `run_evals.py` +4/−1 | new `extra_scorers.py` +46, `tasks.py` +5/−3. About 14 of those lines are this port's spend-guard plumbing; it also reuses the port's judge prompt, parser, and turn context, which a fresh project would have to write | scratch branches, offline tests |
 | Finding why a check failed | JSON plus the terminal table: one lookup | `inspect view` shows each sample's messages, scores, explanations, and model calls | see the viewer note below |
-| Spend control | `--max-calls` request cap | no run-wide cap built in; `cost_limit` is per sample. The port adds a dollar ceiling (`SpendGuard`) with a ledger | `spend.json` |
+| Spend control | `--max-calls` caps attempts, retries included | no run-wide cap built in; `cost_limit` is per sample. The port adds `--max-calls` (logical calls, not attempts) and a dollar ceiling (`SpendGuard`) with a ledger, which refuses paid calls when not started through `run.py` | `spend.json` |
 | Retries | 3 attempts on connection, rate-limit, and 5xx errors, each counted against the cap | `max_retries=2` per call, one log event per attempt (`retries` is never filled; the port counts events) | Haiku 108 calls / 108 attempts, Sonnet 264 / 264; no retries this time |
 | Errors | an unscorable verdict fails the run and is listed | the sample errors and the eval status is `error`; the port's loaders refuse any incomplete log | tests |
 | Run time, 4-way concurrency | 77 s (live calls and judging) | 78 s live; 71 s replay judging against 63 s for the re-judge | wall clock |
 | Cost tracking | token totals, not split by model (step 1 was priced at Sonnet rates as an upper bound) | per-model usage in the log; the port prices it | `compare cost` |
-| Request fidelity | reference | same request fields; extra `tools: []`; an empty reply goes out as `"(no content)"` | FIDELITY.md, canaries |
+| Request fidelity | reference | same request fields; extra `tools: []` and beta headers; an empty reply goes out as `"(no content)"` | FIDELITY.md, canaries |
 | Reuse in another project | budget, retry loop, judge parsing | viewer, logs, epochs, model roles, providers, retries, concurrency, the `pooled` metric | |
 
 **The viewer.** For each case, I timed how long it took to find the cause of a matched failure:
