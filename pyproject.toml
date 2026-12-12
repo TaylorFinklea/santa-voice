@@ -15,5 +15,6 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "inspect-ai>=0.3.297",
     "pytest>=9.2.0",
 ]
