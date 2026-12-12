@@ -529,9 +529,9 @@ Spend tracking:
 - **Ledger:** `evals/results/spend.json`. The port's `SpendGuard` writes it for steps 2–5 and refuses
   any call that could take the total past **$10**.
 - **Baseline (step 1):** `run_evals.py` stays unchanged, so it has no in-code guard. Its worst case is
-  600 calls × $0.016 per call (6k input + 1k output at Sonnet rates) ≈ $9.60, and a realistic run
-  costs about $1.20. Run it first, while the ledger is empty, so the ceiling holds even in the worst
-  case. Afterwards, append its `compare cost` to the ledger by hand.
+  600 calls × $0.022 per call (6k input + 1k output at Sonnet rates) ≈ $13.20, above the $10 ceiling
+  (corrected after review; this plan first said $0.016 and $9.60). A realistic run costs about $1.20
+  (the actual run cost $1.23). Run it first, while the ledger is empty. Afterwards, append its `compare cost` to the ledger by hand.
 - **Reruns:** every rerun, canary and failed attempt gets its own ledger line. Usage the baseline JSON
   drops for errored trials is covered by charging a rerun its worst case.
 

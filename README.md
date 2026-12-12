@@ -143,7 +143,8 @@ then, and the run reports them instead of hiding them:
 The custom harness was reviewed against promptfoo, Inspect AI, DeepEval, and OpenAI Evals. The call loop
 needs the app's own prompt code, a simulated clock, call memory, and the hang-up marker, which any of
 those would still need as custom Python. If the suite grows, Inspect AI is the best fit.
-[An Inspect AI port](docs/evals/inspect-ai-comparison.md) gave identical verdicts on the same transcripts.
+[An Inspect AI port](docs/evals/inspect-ai-comparison.md) agreed with every verdict on the same transcripts (most judges saw
+fewer than 10 cases, so this is a smoke test, not proof).
 
 ## Credits
 
