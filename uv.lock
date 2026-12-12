@@ -3067,7 +3067,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "inspect-ai", specifier = ">=0.3.297" },
+    { name = "inspect-ai", specifier = "==0.3.297" },
     { name = "pytest", specifier = ">=9.2.0" },
 ]
 

@@ -15,6 +15,6 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "inspect-ai>=0.3.297",
+    "inspect-ai==0.3.297",  # pinned: the port and FIDELITY.md were verified against this exact release
     "pytest>=9.2.0",
 ]

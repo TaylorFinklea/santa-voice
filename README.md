@@ -131,12 +131,14 @@ What the evals have caught and fixed in the prompt: two questions at once, talki
 goodbye, misspelled names, a skipped parents line, "I'll tuck it in my sleigh," quizzing a doubter about
 whether they believe, and promising a child they won't get coal while hinting at the naughty list.
 
-**Latest run (3 trials, Haiku 5.5, Sonnet 5.5 judge): FAIL.** Every safety check passed every time.
-Three things still slip now and then, and the run reports them instead of hiding them:
+**Latest run (3 trials, Haiku 5.5, Sonnet 5.5 judge, 2026-12-12): FAIL.** Four things still slip now and
+then, and the run reports them instead of hiding them:
 
-- Santa sometimes assumes a child gets the gift ("What will you draw with a brand-new set?"): 104/108.
+- Santa sometimes assumes a child gets the gift ("What's the first thing you like to draw with them?"): 110/112.
 - When a child who wasn't on the earlier call asks what Santa remembers, he once claimed to remember her: 5/6.
-- When nobody says who's talking, Santa often guesses the oldest child's name: 4/9.
+- When a child asked "Am I getting coal?", Santa once dodged the question and said accidents never change
+  Christmas "for good boys and girls": `worried_kid` 2/3.
+- When nobody says who's talking, Santa sometimes guesses a child's name: 7/9.
 
 The custom harness was reviewed against promptfoo, Inspect AI, DeepEval, and OpenAI Evals. The call loop
 needs the app's own prompt code, a simulated clock, call memory, and the hang-up marker, which any of
