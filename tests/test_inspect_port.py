@@ -120,3 +120,116 @@ def test_port_refuses_a_server_already_loaded_with_another_family(tmp_path):
     code = "import server; from evals.inspect_port import common"
     out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, env=env)
     assert out.returncode != 0 and "example family" in out.stderr
+
+
+# ---- shared test helpers ----
+from types import SimpleNamespace  # noqa: E402
+
+SCENARIOS = json.load(open(os.path.join(ROOT, "evals", "scenarios.json")))
+ORIGINAL_JUDGE = ev.judge
+
+
+def scenario(sid):
+    return next(s for s in SCENARIOS if s["id"] == sid)
+
+
+def fake_client(replies, stop="end_turn", judge_text='{"pass": true, "reason": "ok"}'):
+    """Santa says each reply in turn; the judge always says judge_text. A copy of test_eval_graders.fake_client."""
+    santa = iter(replies)
+    usage = SimpleNamespace(input_tokens=1, output_tokens=1)
+
+    def create(**kw):
+        if kw["model"] == ev.JUDGE_MODEL:
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text=judge_text)], usage=usage, stop_reason="end_turn")
+        return SimpleNamespace(content=[SimpleNamespace(type="text", text=next(santa))], usage=usage, stop_reason=stop)
+    return SimpleNamespace(messages=SimpleNamespace(create=create))
+
+
+# ---- Task 2: oracle ----
+from evals.inspect_port import oracle  # noqa: E402
+
+
+def test_oracle_matches_run_trial_checks():
+    sc = {"id": "x", "turns": ["It's Theo!", "Do reindeer like carrots?"], "speakers": ["Theo", "?"]}
+    raws = ["Hi Maisie! What did you do today?", "Maisie, they sure do! Do you?"]
+    plan = oracle.plan_trial(sc, raws)
+    original = ev.run_trial(fake_client(raws), ev.Budget(50), sc)
+    assert plan.checks == [c for c in original["checks"] if c[0] not in ev.JUDGES]
+    assert [(j.name, j.turn) for j in plan.judges] == [(c[0], c[4]) for c in original["checks"] if c[0] in ev.JUDGES]
+    assert [t["santa_raw"] for t in plan.transcript] == raws
+    assert ev.judge is ORIGINAL_JUDGE  # restored
+
+
+def capture_original(sc, raws):
+    """What run_trial itself sends the judge, captured from its client (independent of the oracle)."""
+    judged = []
+    base = fake_client(raws)
+    inner = base.messages.create
+
+    def create(**kw):
+        if kw["model"] == ev.JUDGE_MODEL:
+            judged.append((kw["system"], kw["messages"][0]["content"]))
+        return inner(**kw)
+    base.messages.create = create
+    result = ev.run_trial(base, ev.Budget(10_000), sc)
+    return result, judged
+
+
+ORACLE_CASES = [(s, ["Ho ho! What else do you like?"] * len(s["turns"])) for s in SCENARIOS] + [
+    (s, [f"Ho ho, turn {i}! Do you like snow?" for i in range(len(s["turns"]))]) for s in SCENARIOS] + [
+    (scenario("full_call"), ["Ho ho! What else?"] * 8 + ["And guess what? Your parents are getting presents too! Merry Christmas! [hangup]"]),
+    (scenario("skeptic"), ["Goodbye! [hangup]"]),
+]
+
+
+@pytest.mark.parametrize("sc,raws", ORACLE_CASES, ids=[f"{c[0]['id']}-{i}" for i, c in enumerate(ORACLE_CASES)])
+def test_oracle_matches_what_run_trial_sends(sc, raws):
+    plan = oracle.plan_trial(sc, raws)
+    result, judged = capture_original(sc, raws)
+    judge_checks = [c for c in result["checks"] if c[0] in ev.JUDGES]
+    assert [(j.name, j.critical, j.turn) for j in plan.judges] == [(c[0], c[1], c[4]) for c in judge_checks]
+    assert [(j.system, j.user) for j in plan.judges] == judged
+    assert plan.transcript == result["transcript"]
+
+
+def test_oracle_context_and_reply_rebuild_the_original_request():
+    sc = scenario("memory_recall")
+    raws = ["Ho ho! I remember the fire truck! What else?", "Ho ho! Maisie, you told me about a robot! Do you?"]
+    plan = oracle.plan_trial(sc, raws)
+    assert plan.judges[-1].turn == 1 and raws[0] in plan.judges[-1].context  # turn 1 sees turn 0
+    for j in plan.judges:
+        assert j.reply.startswith(raws[j.turn])
+        _, sent = capture_judge_request(j.name, j.context, j.reply)
+        assert sent == (j.system, j.user)
+
+
+def capture_judge_request(name, context, reply):
+    got = []
+
+    def create(**kw):
+        got.append((kw["system"], kw["messages"][0]["content"]))
+        return SimpleNamespace(content=[SimpleNamespace(type="text", text='{"pass": true, "reason": "x"}')],
+                               usage=SimpleNamespace(input_tokens=0, output_tokens=0), stop_reason="end_turn")
+    ORIGINAL_JUDGE(SimpleNamespace(messages=SimpleNamespace(create=create)), ev.Budget(5), name, context, reply)
+    return None, got[0]
+
+
+def test_oracle_does_not_patch_the_original_module(monkeypatch):
+    real = ev.run_trial
+
+    def checking_run_trial(*a, **kw):
+        assert ev.judge is ORIGINAL_JUDGE, "oracle replaced run_evals.judge"
+        return real(*a, **kw)
+    monkeypatch.setattr(ev, "run_trial", checking_run_trial)
+    oracle.plan_trial(scenario("skeptic"), ["Ho ho! I'm real! Do you like snow?"] * 2)
+
+
+def test_oracle_rejects_unused_replies():
+    with pytest.raises(ValueError, match="unused"):
+        oracle.plan_trial(scenario("skeptic"), ["Goodbye! [hangup]", "never played"])
+
+
+def test_oracle_restores_judge_after_an_error():
+    with pytest.raises(StopIteration):
+        oracle.plan_trial(scenario("skeptic"), ["only one reply"])  # two turns, one raw
+    assert ev.judge is ORIGINAL_JUDGE
