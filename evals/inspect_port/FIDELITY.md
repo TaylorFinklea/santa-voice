@@ -4,7 +4,7 @@ Read from the installed source of inspect-ai 0.3.297 (`inspect_ai/model/_provide
 `_claude.py`). The body fields `model`, `max_tokens`, `thinking` and `output_config`, and the effort
 beta, were confirmed offline by calling the provider's own `completion_config()` with a dummy key (no
 network). The binding beta, the system and `tools` shapes, and `cache_control` come from reading the
-source; the Task 7 canaries check them on real requests. Result: **no SDK fallback is needed** (`USE_SDK_FOR_SANTA = USE_SDK_FOR_JUDGE = False`).
+source; the Task 7 canaries check them on real requests. Result: **no SDK fallback is needed**, so the port has none: every call goes through Inspect's model API.
 
 | Field | run_evals.py | Inspect port | Same? |
 |---|---|---|---|
@@ -22,6 +22,7 @@ source; the Task 7 canaries check them on real requests. Result: **no SDK fallba
 | Inspect `max_retries` default | — | unlimited if unset; the port always sets 2 | — |
 | System prompt shape | a string | a list with one text block holding the same text (`anthropic.py` ~2205) | same text, different JSON shape |
 | `tools` | omitted | `tools: []` always set (`anthropic.py` ~1056) | extra empty field |
+| Empty Santa reply in history | an empty assistant string (`speakable("*chuckles*")` is `""`); the API most likely rejects it, so the trial errors | Inspect's serializer sends `"(no content)"` instead (`anthropic.py` ~3714, `NO_CONTENT`), so the call goes on | **no**: rare; the port keeps going where the baseline fails |
 | Failed request | raises | some HTTP errors come back as an output with `error` and stand-in text (`anthropic.py` ~2061–2099); `common.reply_text` raises on `error` | yes, via the adapter |
 
 Other facts the plan relies on:

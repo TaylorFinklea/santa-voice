@@ -27,7 +27,6 @@ if server.FAMILY != server.load_family(_EXAMPLE_FAMILY):
     raise RuntimeError("server was loaded with a family other than the example family; "
                        "import evals.inspect_port before server")
 
-import anthropic  # noqa: E402
 from inspect_ai.model import (  # noqa: E402
     ChatMessage,
     ChatMessageAssistant,
@@ -44,8 +43,6 @@ JUDGE_CONFIG = GenerateConfig(max_tokens=1000, reasoning_effort="none",
                               max_retries=2, attempt_timeout=60, cache_prompt=False)
 # The Anthropic SDK inside Inspect retries twice on its own by default; Inspect's max_retries is the only retry layer.
 MODEL_ARGS = {"max_retries": 0}
-USE_SDK_FOR_SANTA = False
-USE_SDK_FOR_JUDGE = False
 
 PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.00, 10.00)}  # USD per million tokens, in / out
 
@@ -74,12 +71,9 @@ def reply_text(output: ModelOutput) -> tuple[str, str]:
     return text, _STOP.get(output.stop_reason, output.stop_reason)
 
 
-def sdk_client() -> anthropic.Anthropic:
-    """The only place a fallback SDK client is built. Tests replace this."""
-    return anthropic.Anthropic(max_retries=0, timeout=60)
-
-
 def model_price(model: str) -> tuple[float, float]:
+    if model.startswith("mockllm/"):
+        return 0.0, 0.0  # Inspect's offline mock model, used by the tests
     return PRICES[model.split("/")[-1]]
 
 
@@ -105,8 +99,9 @@ class SpendGuard:
             return 0.0
         return sum(e["usd"] for e in json.load(open(self.ledger)))
 
-    def reserve(self, model: str, max_out: int, est_in: int) -> float:
-        worst = usd(model, input_tokens=est_in, output_tokens=max_out)
+    def reserve(self, model: str, max_out: int, est_in: int, attempts: int = 3) -> float:
+        """Hold the worst case for one call: every attempt Inspect may make (max_retries=2) fully billed."""
+        worst = attempts * usd(model, input_tokens=est_in, output_tokens=max_out)
         with self.lock:
             if self.ledger_total() + self.spent + self.reserved + worst > self.ceiling:
                 raise RuntimeError(f"spend ceiling ${self.ceiling:.2f} would be passed")
