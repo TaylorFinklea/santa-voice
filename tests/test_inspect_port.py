@@ -553,3 +553,207 @@ def test_judge_model_receives_the_original_prompt_uncached(tmp_path, monkeypatch
     assert [(m[0].text, m[1].text) for _, m, _ in seen] == expected
     assert [m[0].role for _, m, _ in seen] == ["system"] * len(expected)
     assert all(c is False for *_, c in seen)  # never served from Inspect's output cache
+
+
+# ---- Task 5: tasks and runner ----
+import subprocess  # noqa: E402
+
+from evals.inspect_port import run, tasks  # noqa: E402
+
+
+def clean_commit():
+    return subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+
+def make_results_file(tmp_path, results=None, **overrides):
+    """A results file like run_evals.py writes, current and complete unless overridden."""
+    if results is None:
+        results = []
+        for s in SCENARIOS:
+            raws = [VARIANTS["compliant"]] * len(s["turns"])
+            plan = oracle.plan_trial(s, raws)
+            results += [{"scenario": s["id"], "trial": t, "transcript": plan.transcript, "checks": plan.checks,
+                         "usage": {"input": 0, "output": 0}} for t in range(3)]
+    data = {"model": ev.server.API_MODEL, "judge": ev.JUDGE_MODEL, "commit": clean_commit(),
+            "scenarios_sha256": ev.digest(json.dumps(SCENARIOS, sort_keys=True)),
+            "prompt_sha256": ev.digest(ev.prompt_fingerprint()),
+            "scenario_ids": [s["id"] for s in SCENARIOS], "trials": 3, "results": results, "errors": [], "stats": {}}
+    data.update(overrides)
+    f = tmp_path / "results.json"
+    f.write_text(json.dumps(data))
+    return f
+
+
+def test_live_dataset_has_every_scenario():
+    t = tasks.santa_live()
+    assert [s.id for s in t.dataset] == [s["id"] for s in SCENARIOS] and t.epochs == 3
+    assert all(s.metadata["scenario"]["id"] == s.id for s in t.dataset)
+
+
+def test_live_sets_the_run_budget():
+    tasks.santa_live(max_calls=7)
+    assert sol.BUDGET.left == 7
+
+
+@pytest.mark.parametrize("field,value,match", [
+    ("prompt_sha256", "0" * 12, "prompt"), ("scenarios_sha256", "0" * 12, "scenarios"),
+    ("judge", "claude-opus-5-5", "judge"), ("model", "claude-opus-5-5", "model"),
+    ("commit", "abc1234-dirty", "dirty"), ("commit", "unknown", "commit"), ("commit", "0000000", "commit"),
+    ("errors", [{"x": 1}], "error"), ("trials", 2, "trials")])
+def test_replay_rejects_stale_results(tmp_path, field, value, match):
+    f = make_results_file(tmp_path, **{field: value})
+    with pytest.raises(ValueError, match=match):
+        tasks.santa_replay(str(f))
+
+
+def test_replay_rejects_incomplete_or_doctored_transcripts(tmp_path):
+    good = json.loads(make_results_file(tmp_path).read_text())["results"]
+    cases = {
+        "missing": good[1:],
+        "duplicate": good + [good[0]],
+        "family": [dict(good[0], transcript=[dict(good[0]["transcript"][0], family="something else")])] + good[1:],
+        "short": [r if r["scenario"] != "gift_ask" or r["trial"] else dict(r, transcript=r["transcript"][:1]) for r in good],
+        "early hang-up": [r if r["scenario"] != "gift_ask" or r["trial"] else
+                          dict(r, transcript=[dict(r["transcript"][0], santa_raw="Bye! [hangup]"), r["transcript"][1]])
+                          for r in good],
+    }
+    for name, results in cases.items():
+        with pytest.raises(ValueError):
+            tasks.check_results_file(str(make_results_file(tmp_path, results=results)))
+
+
+def test_replay_builds_one_sample_per_trial(tmp_path):
+    f = make_results_file(tmp_path)
+    t = tasks.santa_replay(str(f))
+    assert len(t.dataset) == 19 * 3 and t.dataset[0].input and t.epochs == 1
+    assert t.dataset[0].id == f"{SCENARIOS[0]['id']}#0" and t.dataset[0].metadata["santa_raws"]
+    assert t.metadata["baseline"]["commit"] == clean_commit()
+    assert t.metadata["baseline"]["results_sha256"] == __import__("hashlib").sha256(f.read_bytes()).hexdigest()
+
+
+def test_replay_runs_offline_end_to_end(tmp_path):
+    from inspect_ai import eval as inspect_eval
+    from inspect_ai.model import get_model
+    t = tasks.santa_replay(str(make_results_file(tmp_path)))
+    grader = get_model("mockllm/model", memoize=False,
+                       custom_outputs=(ModelOutput.from_content("mockllm/model", PASS_JSON) for _ in itertools.count()))
+    log = inspect_eval(t, model="mockllm/model", model_roles={"grader": grader}, log_dir=str(tmp_path),
+                       display="none", sample_id=["gift_ask#0", "skeptic#2"])[0]
+    assert log.status == "success", log.error
+    assert len(log.samples) == 2
+
+
+@pytest.mark.parametrize("var", ["SANTA_JUDGE_MODEL", "SANTA_API_MODEL"])
+def test_runner_refuses_model_overrides(monkeypatch, var):
+    monkeypatch.setenv(var, "x")
+    with pytest.raises(SystemExit, match=var):
+        run.main(["live"])
+
+
+def test_runner_exits_without_a_key(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(run, "keychain_key", lambda: None)
+    with pytest.raises(SystemExit, match="No Anthropic key"):
+        run.main(["live"])
+
+
+def _mutate_first(tmp_path, fn):
+    data = json.loads(make_results_file(tmp_path).read_text())
+    fn(data)
+    f = tmp_path / "results.json"
+    f.write_text(json.dumps(data))
+    return str(f)
+
+
+@pytest.mark.parametrize("name,fn", [
+    ("no errors key", lambda d: d.pop("errors")),
+    ("no checks", lambda d: d["results"][0].pop("checks")),
+    ("no usage", lambda d: d["results"][0].pop("usage")),
+    ("no santa_raw", lambda d: d["results"][0]["transcript"][-1].pop("santa_raw")),
+    ("float trial", lambda d: d["results"][0].update(trial=0.0)),
+    ("bool trial", lambda d: d["results"][1].update(trial=True)),
+    ("no results", lambda d: d.pop("results")),
+    ("revision name", lambda d: d.update(commit="HEAD")),
+    ("option-shaped commit", lambda d: d.update(commit="--output=x")),
+])
+def test_results_check_raises_valueerror_on_malformed_files(tmp_path, name, fn):
+    with pytest.raises(ValueError):
+        tasks.check_results_file(_mutate_first(tmp_path, fn))
+
+
+def test_replay_hashes_the_bytes_it_scored(tmp_path, monkeypatch):
+    f = make_results_file(tmp_path)
+    original = f.read_bytes()
+    real = tasks.check_results_file
+
+    def swap_after_check(path):
+        data = real(path)
+        f.write_text("{}")  # replaced after it was read
+        return data
+    monkeypatch.setattr(tasks, "check_results_file", swap_after_check)
+    t = tasks.santa_replay(str(f))
+    assert t.metadata["baseline"]["results_sha256"] == __import__("hashlib").sha256(original).hexdigest()
+
+
+class FakeLog:
+    status, location = "success", "fake.eval"
+
+
+def fake_runner(monkeypatch, tmp_path, raises=None):
+    calls = {}
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-not-real")
+    monkeypatch.setattr(run, "LEDGER", str(tmp_path / "spend.json"))
+    monkeypatch.setattr(run, "keychain_key", lambda: pytest.fail("keychain read with a key already set"))
+
+    def fake_eval(task, **kw):
+        calls.update(kw, task=task)
+        common.GUARD.charge("claude-haiku-5-5", SimpleNamespace(input_tokens=1_000_000, output_tokens=0))
+        if raises:
+            raise raises
+        return [FakeLog()]
+    import inspect_ai
+    monkeypatch.setattr(inspect_ai, "eval", fake_eval)
+    return calls
+
+
+def test_runner_runs_the_baseline_models_and_settings(monkeypatch, tmp_path):
+    calls = fake_runner(monkeypatch, tmp_path)
+    with pytest.raises(SystemExit) as e:
+        run.main(["live", "--sample-id", "gift_ask", "--epochs", "1", "--max-calls", "9"])
+    assert e.value.code == 0
+    assert str(calls["model"]) == f"anthropic/{ev.server.API_MODEL}"
+    assert str(calls["model_roles"]["grader"]) == f"anthropic/{ev.JUDGE_MODEL}"
+    assert calls["max_samples"] == 4 and calls["max_connections"] == 4 and calls["log_model_api"] is True
+    assert calls["sample_id"] == ["gift_ask"] and calls["epochs"] == 1 and sol.BUDGET.left == 9
+    assert json.load(open(tmp_path / "spend.json")) == [{"step": "live-canary", "usd": 0.1}]
+    assert "test-key-not-real" not in " ".join(sys.argv)
+
+
+def test_runner_records_spend_when_the_eval_crashes(monkeypatch, tmp_path):
+    fake_runner(monkeypatch, tmp_path, raises=RuntimeError("boom"))
+    with pytest.raises(RuntimeError, match="boom"):
+        run.main(["live"])
+    assert json.load(open(tmp_path / "spend.json")) == [{"step": "live", "usd": 0.1}]
+
+
+@pytest.mark.parametrize("argv", [["live", "--max-calls", "0"], ["live", "--epochs", "0"], ["live", "--limit", "0"],
+                                  ["replay"], ["live", "results.json"]])
+def test_runner_rejects_bad_arguments_before_spending(monkeypatch, tmp_path, argv):
+    calls = fake_runner(monkeypatch, tmp_path)
+    with pytest.raises(SystemExit) as e:
+        run.main(argv)
+    assert e.value.code not in (0, None) and not calls
+
+
+def test_runner_refuses_an_empty_override(monkeypatch):
+    monkeypatch.setenv("SANTA_API_MODEL", "")
+    with pytest.raises(SystemExit, match="SANTA_API_MODEL"):
+        run.main(["live"])
+
+
+def test_runner_uses_the_api_key_not_an_oauth_token(monkeypatch, tmp_path):
+    fake_runner(monkeypatch, tmp_path)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "token-not-real")
+    with pytest.raises(SystemExit):
+        run.main(["live"])
+    assert "ANTHROPIC_AUTH_TOKEN" not in os.environ  # Inspect would prefer it over the key; run_evals ignores it
