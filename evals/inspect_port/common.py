@@ -109,9 +109,15 @@ class SpendGuard:
         return worst
 
     def release(self, reserved: float) -> None:
-        """Free a reservation whose call failed before any usage came back."""
+        """Free a reservation whose call was never sent."""
         with self.lock:
             self.reserved = max(0.0, self.reserved - reserved)
+
+    def forfeit(self, reserved: float) -> None:
+        """A call failed after it may have been sent (a timeout can still be billed): count the whole reservation as spent."""
+        with self.lock:
+            self.reserved = max(0.0, self.reserved - reserved)
+            self.spent += reserved
 
     def charge(self, model: str, usage, reserved: float = 0.0) -> None:
         """Add a call's real cost. `usage` is an Inspect ModelUsage or an Anthropic SDK Usage."""

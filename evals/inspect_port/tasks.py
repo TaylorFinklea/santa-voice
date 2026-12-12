@@ -105,6 +105,8 @@ def check_results_file(path: str) -> dict:
         where = f"{r['scenario']}#{r['trial']}"
         if not tr or [t["family"] for t in tr] != turns[:len(tr)]:
             raise ValueError(f"{where}: transcript family lines aren't the scenario's turns")
+        if any(t["santa_spoken"] != server.speakable(t["santa_raw"]) for t in tr):
+            raise ValueError(f"{where}: saved spoken text doesn't match what the raw reply speaks as")
         if any(server.HANGUP.search(t["santa_raw"]) for t in tr[:-1]):
             raise ValueError(f"{where}: Santa hung up before the last saved reply")
         if len(tr) < len(turns) and not server.HANGUP.search(tr[-1]["santa_raw"]):

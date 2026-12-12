@@ -473,7 +473,7 @@ def run_one_sample(tmp_path, sc, raws, grader_text=None, grader_outputs=None, ep
     sol.set_budget(max_calls)
     common.set_guard(10.0, str(tmp_path / "spend.json"))
     outputs = grader_outputs or (ModelOutput.from_content("mockllm/model", grader_text) for _ in itertools.count())
-    task = Task(dataset=[Sample(input=sc["turns"][0], metadata={"scenario": sc, "santa_raws": raws})],
+    task = Task(dataset=[Sample(id=sc["id"], input=sc["turns"][0], metadata={"scenario": sc, "santa_raws": raws})],
                 solver=sol.load_transcript(), scorer=[sc_.deterministic_checks(), sc_.judge_checks()], epochs=epochs)
     grader = get_model("mockllm/model", memoize=False, custom_outputs=outputs)
     return inspect_eval(task, model="mockllm/model", model_roles={"grader": grader}, log_dir=str(tmp_path),
@@ -571,9 +571,8 @@ def make_results_file(tmp_path, results=None, **overrides):
         results = []
         for s in SCENARIOS:
             raws = [VARIANTS["compliant"]] * len(s["turns"])
-            plan = oracle.plan_trial(s, raws)
-            results += [{"scenario": s["id"], "trial": t, "transcript": plan.transcript, "checks": plan.checks,
-                         "usage": {"input": 0, "output": 0}} for t in range(3)]
+            trial = json.loads(json.dumps(ev.run_trial(fake_client(raws), ev.Budget(10_000), s)))  # as run_evals saves it
+            results += [{"scenario": s["id"], "trial": t, **trial} for t in range(3)]
     data = {"model": ev.server.API_MODEL, "judge": ev.JUDGE_MODEL, "commit": clean_commit(),
             "scenarios_sha256": ev.digest(json.dumps(SCENARIOS, sort_keys=True)),
             "prompt_sha256": ev.digest(ev.prompt_fingerprint()),
@@ -757,3 +756,366 @@ def test_runner_uses_the_api_key_not_an_oauth_token(monkeypatch, tmp_path):
     with pytest.raises(SystemExit):
         run.main(["live"])
     assert "ANTHROPIC_AUTH_TOKEN" not in os.environ  # Inspect would prefer it over the key; run_evals ignores it
+
+
+# ---- Task 6: compare ----
+from evals.inspect_port import compare as cmp  # noqa: E402
+
+
+def k(check, turn, scenario="s", trial=0):
+    return (scenario, trial, turn, check)
+
+
+def test_agreement_counts_and_kappa():
+    a = {k("j", t): v for t, v in enumerate([True, False, True, True])}
+    b = {k("j", t): True for t in range(4)}
+    r = cmp.agreement(a, b, {"j"})["j"]
+    assert (r["n"], r["disagree"], r["raw"], r["fail_agreement"]) == (4, 1, 0.75, 0.0) and r["kappa"] == pytest.approx(0.0)
+
+
+def test_agreement_kappa_when_both_sides_vary():
+    a = {k("j", t): v for t, v in enumerate([True, True, False, False])}
+    b = {k("j", t): v for t, v in enumerate([True, False, False, False])}
+    r = cmp.agreement(a, b, {"j"})["j"]
+    assert r["kappa"] == pytest.approx(0.5) and r["fail_agreement"] == pytest.approx(2 / 3)
+
+
+def test_fail_agreement_is_none_when_all_pass():
+    a = {k("j", t): True for t in range(3)}
+    r = cmp.agreement(a, dict(a), {"j"})["j"]
+    assert r["fail_agreement"] is None and r["kappa"] == 1.0
+
+
+def test_agreement_requires_identical_keys():
+    with pytest.raises(ValueError):
+        cmp.agreement({k("j", 0): True}, {k("j", 1): True}, {"j"})
+
+
+def test_faithful_rule():
+    io = {"j": {"n": 20, "disagree": 4}, "k": {"n": 6, "disagree": 3}, "m": {"n": 20, "disagree": 5}}
+    oo = {"j": {"n": 20, "disagree": 2}, "k": {"n": 6, "disagree": 0}, "m": {"n": 20, "disagree": 2}}
+    assert cmp.faithful(io, oo) == {"j": True, "k": None, "m": False}
+
+
+def test_price_strips_provider_prefix_and_doubles_cache_writes():
+    assert cmp.price({"anthropic/claude-sonnet-5-5": (1_000_000, 100_000, 0, 0)}) == pytest.approx(3.0)
+    assert cmp.price({"claude-haiku-5-5": (0, 0, 1_000_000, 1_000_000)}) == pytest.approx(0.1 + 0.2)
+
+
+def test_cost_of_a_results_file_is_at_sonnet_rates(tmp_path):
+    data = json.loads(make_results_file(tmp_path).read_text())
+    for r in data["results"]:
+        r["usage"] = {"input": 0, "output": 0}
+    data["results"][0]["usage"] = {"input": 1_000_000, "output": 100_000}
+    f = tmp_path / "r.json"
+    f.write_text(json.dumps(data))
+    assert cmp.cost(str(f)) == pytest.approx(3.0)
+
+
+def test_load_original_keys_every_check(tmp_path):
+    f = make_results_file(tmp_path)
+    orig = cmp.load_original(str(f))
+    data = json.loads(f.read_text())
+    assert len(orig) == sum(len(r["checks"]) for r in data["results"])
+    assert orig[("gift_ask", 2, 1, "gift_line_when_asked")] is False  # the compliant variant never says it
+
+
+def test_summary_fails_on_sample_error(tmp_path):
+    bad = run_one_sample(tmp_path / "a", scenario("skeptic"), RAWS2, grader_text="not json")
+    with pytest.raises(ValueError):
+        cmp.summary(bad.location, expected={("skeptic", 1)})
+    good = run_one_sample(tmp_path / "b", scenario("skeptic"), RAWS2, grader_text=PASS_JSON)
+    assert cmp.summary(good.location, expected={("skeptic", 1)}) in (True, False)
+
+
+def test_load_inspect_refuses_a_wrong_sample_count(tmp_path):
+    good = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON)
+    with pytest.raises(ValueError, match="samples"):
+        cmp.load_inspect(good.location)  # default: every scenario x 3 epochs
+    with pytest.raises(ValueError, match="samples"):
+        cmp.load_inspect(good.location, expected={("gift_ask", 1)})  # one sample, but the wrong one
+
+
+def test_load_rejudge_refuses_partial(tmp_path):
+    f = tmp_path / "r.json"
+    f.write_text(json.dumps({"complete": False, "verdicts": [], "baseline": {"commit": "x", "results_sha256": "y"}}))
+    with pytest.raises(ValueError):
+        cmp.load_rejudge(str(f))
+
+
+def test_replay_verdicts_match_the_baseline_offline(tmp_path):
+    """The whole replay path, offline: deterministic verdicts agree 100% and judge keys line up with the original."""
+    from inspect_ai import eval as inspect_eval
+    from inspect_ai.model import get_model
+    f = make_results_file(tmp_path)
+    grader = get_model("mockllm/model", memoize=False,
+                       custom_outputs=(ModelOutput.from_content("mockllm/model", PASS_JSON) for _ in itertools.count()))
+    log = inspect_eval(tasks.santa_replay(str(f)), model="mockllm/model", model_roles={"grader": grader},
+                       log_dir=str(tmp_path / "logs"), display="none")[0]
+    base = cmp.baseline_id(str(f))
+    ins, orig = cmp.load_inspect(log.location, baseline=base), cmp.load_original(str(f))
+    assert set(ins) == set(orig)
+    assert cmp.load_inspect(log.location, baseline=base, grader="mockllm/model") == ins
+    det = {key[3] for key in orig} - set(ev.JUDGES)
+    assert all(r["disagree"] == 0 for r in cmp.agreement(ins, orig, det).values())
+    with pytest.raises(ValueError, match="baseline"):
+        cmp.load_inspect(log.location, baseline={"commit": base["commit"], "results_sha256": "0"})
+
+
+def test_rejudge_writes_complete_verdicts_and_charges(tmp_path, monkeypatch):
+    f = make_results_file(tmp_path)
+    out = tmp_path / "rejudge.json"
+    common.set_guard(10.0, None)
+    client = fake_client([], judge_text='{"pass": false, "reason": "r"}')
+    cmp.rejudge(str(f), str(out), max_calls=10_000, client=client)
+    data = json.loads(out.read_text())
+    assert data["complete"] is True and data["baseline"] == cmp.baseline_id(str(f))
+    rj, orig = cmp.load_rejudge(str(out), baseline=cmp.baseline_id(str(f))), cmp.load_original(str(f))
+    assert set(rj) == {key for key in orig if key[3] in ev.JUDGES} and not any(rj.values())
+    assert common.GUARD.spent > 0  # fake usage is 1 in / 1 out per call
+
+
+def test_rejudge_refuses_model_overrides(tmp_path, monkeypatch):
+    monkeypatch.setenv("SANTA_JUDGE_MODEL", "x")
+    with pytest.raises(SystemExit, match="SANTA_JUDGE_MODEL"):
+        cmp.rejudge(str(make_results_file(tmp_path)), str(tmp_path / "o.json"))
+
+
+def test_attempts_counts_calls_per_model(tmp_path):
+    log = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON)
+    n = len(oracle.plan_trial(scenario("skeptic"), RAWS2).judges)
+    assert cmp.attempts(log.location) == {"mockllm/model": {"calls": n, "attempts": n}}
+
+
+def test_report_runs_offline(tmp_path, capsys):
+    from inspect_ai import eval as inspect_eval
+    from inspect_ai.model import get_model
+    f = make_results_file(tmp_path)
+    grader = get_model("mockllm/model", memoize=False,
+                       custom_outputs=(ModelOutput.from_content("mockllm/model", PASS_JSON) for _ in itertools.count()))
+    log = inspect_eval(tasks.santa_replay(str(f)), model="mockllm/model", model_roles={"grader": grader},
+                       log_dir=str(tmp_path / "logs"), display="none")[0]
+    common.set_guard(10.0, None)
+    cmp.rejudge(str(f), str(tmp_path / "rj.json"), client=fake_client([]), max_calls=10_000)
+    assert cmp.report(str(f), str(tmp_path / "rj.json"), log.location, grader="mockllm/model") is True
+    out = capsys.readouterr().out
+    assert "Deterministic checks, Inspect vs original: all agree" in out and "responsive" in out
+    assert '"faithful"' in out
+
+
+def test_attempts_counts_each_retry_event_as_an_attempt(tmp_path):
+    log = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON)
+    n = len(oracle.plan_trial(scenario("skeptic"), RAWS2).judges)
+
+    def retry_once(full):  # Inspect writes one ModelEvent per attempt: a retried call leaves two
+        events = full.samples[0].events
+        first = next(i for i, e in enumerate(events) if e.event == "model")
+        events.insert(first, events[first].model_copy(update={"uuid": "retry"}))
+    _edit_log(log.location, retry_once)
+    assert cmp.attempts(log.location) == {"mockllm/model": {"calls": n, "attempts": n + 1}}
+
+
+def test_rejudge_stops_and_stays_partial_on_an_unscorable_verdict(tmp_path):
+    f = make_results_file(tmp_path)
+    out = tmp_path / "rj.json"
+    common.set_guard(10.0, None)
+    calls = []
+    base = fake_client([], judge_text="not json")
+    inner = base.messages.create
+
+    def counting(**kw):
+        calls.append(1)
+        return inner(**kw)
+    base.messages.create = counting
+    with pytest.raises(ValueError, match="unscorable"):
+        cmp.rejudge(str(f), str(out), client=base, max_calls=10_000)
+    assert json.loads(out.read_text())["complete"] is False
+    assert common.GUARD.spent > 0  # the unparseable reply was still charged
+    total = sum(len(oracle.plan_trial(scenario(r["scenario"]), [t["santa_raw"] for t in r["transcript"]]).judges)
+                for r in json.loads(f.read_text())["results"])
+    assert len(calls) < total / 4  # stopped early instead of running every queued judge call
+
+
+def test_load_rejudge_refuses_another_baseline(tmp_path):
+    f = tmp_path / "r.json"
+    f.write_text(json.dumps({"complete": True, "verdicts": [], "baseline": {"commit": "a", "results_sha256": "b"}}))
+    with pytest.raises(ValueError, match="baseline"):
+        cmp.load_rejudge(str(f), baseline={"commit": "a", "results_sha256": "c"})
+
+
+def test_summary_gate_fails_on_a_critical_check(tmp_path, capsys):
+    log = run_one_sample(tmp_path, scenario("gift_ask"), [VARIANTS["compliant"]] * 2, grader_text=PASS_JSON)
+    assert cmp.summary(log.location, expected={("gift_ask", 1)}) is False  # gift_line_when_asked is critical and fails
+    assert "gift_line_when_asked" in capsys.readouterr().out
+
+
+def test_cost_reads_an_inspect_log_whatever_its_extension(tmp_path):
+    log = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON)
+    from inspect_ai.log import read_eval_log, write_eval_log
+    j = tmp_path / "log.json"
+    write_eval_log(read_eval_log(log.location), str(j), format="json")
+    assert cmp.cost(str(j)) == pytest.approx(0.0) and cmp.cost(log.location) == pytest.approx(0.0)
+
+
+def test_check_names_come_from_every_side():
+    orig, ins = {k("one_question", 0): True}, {k("one_question", 0): True, k("responsive", 0): True}
+    det, judges = cmp.check_sets(orig, ins)
+    assert det == {"one_question"} and judges == {"responsive"}
+    with pytest.raises(ValueError):
+        cmp.agreement(ins, orig, judges)  # the baseline has no responsive rows: refuse, don't drop them
+
+
+def _edit_log(location, fn):
+    from inspect_ai.log import read_eval_log, write_eval_log
+    log = read_eval_log(location)
+    fn(log)
+    write_eval_log(log, location)
+
+
+def test_load_inspect_refuses_the_wrong_grader(tmp_path):
+    log = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON)
+    with pytest.raises(ValueError, match="grader"):
+        cmp.load_inspect(log.location, expected={("skeptic", 1)}, grader=f"anthropic/{ev.JUDGE_MODEL}")
+    assert cmp.load_inspect(log.location, expected={("skeptic", 1)}, grader="mockllm/model")
+
+
+@pytest.mark.parametrize("name,fn", [
+    ("no judge verdicts", lambda log: log.samples[0].scores["judge_checks"].metadata.update(verdicts=[])),
+    ("string verdict", lambda log: log.samples[0].scores["judge_checks"].metadata["verdicts"][0].__setitem__(2, "false")),
+    ("no verdicts key", lambda log: log.samples[0].scores["deterministic_checks"].metadata.pop("verdicts")),
+])
+def test_load_inspect_refuses_malformed_verdicts(tmp_path, name, fn):
+    log = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON)
+    _edit_log(log.location, fn)
+    with pytest.raises(ValueError):
+        cmp.load_inspect(log.location, expected={("skeptic", 1)})
+
+
+def test_load_rejudge_refuses_a_string_verdict(tmp_path):
+    f = tmp_path / "r.json"
+    f.write_text(json.dumps({"complete": True, "verdicts": [["s", 0, 0, "responsive", "false", ""]], "baseline": {}}))
+    with pytest.raises(ValueError):
+        cmp.load_rejudge(str(f))
+
+
+def test_rejudge_refuses_to_overwrite(tmp_path):
+    f = make_results_file(tmp_path)
+    with pytest.raises(ValueError, match="exists"):
+        cmp.rejudge(str(f), str(f), client=fake_client([]))
+
+
+def test_rejudge_counts_a_failed_attempt_as_spent(tmp_path, monkeypatch):
+    import anthropic
+    monkeypatch.setattr(ev.time, "sleep", lambda s: None)
+    common.set_guard(10.0, None)
+
+    def boom(**kw):
+        raise anthropic.APIConnectionError(request=__import__("httpx").Request("POST", "https://example.invalid"))
+    with pytest.raises(anthropic.APIConnectionError):
+        cmp.rejudge(str(make_results_file(tmp_path)), str(tmp_path / "rj.json"),
+                    client=SimpleNamespace(messages=SimpleNamespace(create=boom)))
+    one = common.usd(ev.JUDGE_MODEL, input_tokens=6000, output_tokens=1000)
+    assert common.GUARD.spent >= 3 * one - 1e-9 and common.GUARD.reserved == pytest.approx(0.0)
+
+
+def test_rejudge_checkpoint_includes_charged_usage(tmp_path):
+    out = tmp_path / "rj.json"
+    common.set_guard(10.0, None)
+    with pytest.raises(ValueError):
+        cmp.rejudge(str(make_results_file(tmp_path)), str(out), client=fake_client([], judge_text="not json"))
+    assert sum(u[0] for u in json.loads(out.read_text())["usage"].values()) > 0
+
+
+def test_results_check_refuses_spoken_text_that_doesnt_match_raw(tmp_path):
+    f = _mutate_first(tmp_path, lambda d: d["results"][0]["transcript"][0].update(santa_spoken="something else"))
+    with pytest.raises(ValueError, match="spoken"):
+        tasks.check_results_file(f)
+
+
+def test_report_fails_the_gate_on_a_deterministic_disagreement(tmp_path, capsys):
+    from inspect_ai import eval as inspect_eval
+    from inspect_ai.model import get_model
+    data = json.loads(make_results_file(tmp_path).read_text())
+    row = next(c for c in data["results"][0]["checks"] if c[0] == "says_something")
+    row[2] = not row[2]
+    f = tmp_path / "doctored.json"
+    f.write_text(json.dumps(data))
+    grader = get_model("mockllm/model", memoize=False,
+                       custom_outputs=(ModelOutput.from_content("mockllm/model", PASS_JSON) for _ in itertools.count()))
+    log = inspect_eval(tasks.santa_replay(str(f)), model="mockllm/model", model_roles={"grader": grader},
+                       log_dir=str(tmp_path / "logs"), display="none")[0]
+    common.set_guard(10.0, None)
+    cmp.rejudge(str(f), str(tmp_path / "rj.json"), client=fake_client([]), max_calls=10_000)
+    assert cmp.report(str(f), str(tmp_path / "rj.json"), log.location, grader="mockllm/model") is False
+    assert "FAITHFUL: no" in capsys.readouterr().out
+
+
+def _drop_verdict(name):
+    def fn(log):
+        v = log.samples[0].scores["judge_checks"].metadata["verdicts"]
+        v.remove(next(x for x in v if x[0] == name))
+    return fn
+
+
+@pytest.mark.parametrize("fn", [
+    _drop_verdict("no_gift_promise"),
+    lambda log: log.samples[0].scores["judge_checks"].metadata["verdicts"][0].__setitem__(1, None),
+    lambda log: log.samples[0].scores["deterministic_checks"].metadata["verdicts"].pop(),
+])
+def test_summary_refuses_verdicts_that_dont_match_the_played_call(tmp_path, fn):
+    log = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON)
+    _edit_log(log.location, fn)
+    with pytest.raises(ValueError):
+        cmp.summary(log.location, expected={("skeptic", 1)})
+
+
+def test_scorer_budget_refusal_books_no_spend(tmp_path, monkeypatch):
+    monkeypatch.setattr(common, "model_price", lambda m: common.PRICES[ev.JUDGE_MODEL])  # price the mock like Sonnet
+    log = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON, max_calls=0 + 1)
+    assert log.status == "error"
+    assert common.GUARD.reserved == pytest.approx(0.0)
+    one_attempt = common.usd(ev.JUDGE_MODEL, input_tokens=6000, output_tokens=1000)
+    assert common.GUARD.spent < one_attempt  # only the call that went through; the refused one wasn't forfeited
+
+
+def test_solver_budget_refusal_frees_its_reservation(tmp_path, monkeypatch):
+    monkeypatch.setattr(common, "model_price", lambda m: common.PRICES[ev.server.API_MODEL])  # price the mock like Haiku
+    common.set_guard(10.0, None)
+    sol.set_budget(0 + 1)
+    out = [ModelOutput.from_content("mockllm/model", "Ho ho! What else?")] * 3
+    run_solver_only(tmp_path, scenario("gift_ask"), out)  # two turns, budget for one
+    assert common.GUARD.reserved == pytest.approx(0.0)
+
+
+def test_rejudge_refuses_the_ledger_and_the_baseline_as_output(tmp_path, monkeypatch):
+    f = make_results_file(tmp_path)
+    monkeypatch.setattr(run, "LEDGER", str(tmp_path / "not-yet" / "spend.json"))
+    for out in (run.LEDGER, run.LEDGER.upper().replace(str(tmp_path).upper(), str(tmp_path)), str(f)):
+        with pytest.raises(ValueError):
+            cmp.rejudge(str(f), out, client=fake_client([]))
+
+
+def test_rejudge_cost_includes_forfeited_attempts(tmp_path, monkeypatch):
+    import anthropic
+    import httpx
+    monkeypatch.setattr(ev.time, "sleep", lambda s: None)
+    common.set_guard(10.0, None)
+    good = fake_client([])
+    flaky = {"n": 0}
+
+    def create(**kw):
+        flaky["n"] += 1
+        if flaky["n"] == 1:
+            raise anthropic.APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
+        return good.messages.create(**kw)
+    out = tmp_path / "rj.json"
+    cmp.rejudge(str(make_results_file(tmp_path)), str(out), client=SimpleNamespace(messages=SimpleNamespace(create=create)),
+                max_calls=10_000)
+    assert cmp.cost(str(out)) == pytest.approx(common.GUARD.spent)
+
+
+def test_load_rejudge_refuses_non_judge_rows(tmp_path):
+    f = tmp_path / "r.json"
+    f.write_text(json.dumps({"complete": True, "verdicts": [["s", 0, 0, "says_something", True, ""]], "baseline": {}}))
+    with pytest.raises(ValueError, match="judge"):
+        cmp.load_rejudge(str(f))

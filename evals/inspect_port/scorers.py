@@ -151,10 +151,14 @@ def judge_checks():
             held = common.GUARD.reserve(str(model), max_out=1000, est_in=6000)
             try:
                 solver.BUDGET.take()
+            except BaseException:
+                common.GUARD.release(held)  # never sent
+                raise
+            try:
                 out = await model.generate(to_chat(system, [{"role": "user", "content": user}]),
                                            config=common.JUDGE_CONFIG, cache=False)
             except BaseException:
-                common.GUARD.release(held)
+                common.GUARD.forfeit(held)
                 raise
             common.GUARD.charge(str(model), out.usage, reserved=held)
             passed, reason = parse_verdict(common.reply_text(out)[0])

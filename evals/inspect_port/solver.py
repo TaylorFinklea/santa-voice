@@ -117,11 +117,15 @@ def play_scenario():
 
         async def reply(system: str, messages: list[dict]) -> tuple[str, str]:
             held = common.GUARD.reserve(str(model), max_out=400, est_in=4000)
-            BUDGET.take()
+            try:
+                BUDGET.take()
+            except BaseException:
+                common.GUARD.release(held)  # never sent
+                raise
             try:
                 out = await model.generate(to_chat(system, messages), config=common.SANTA_CONFIG, cache=False)
             except BaseException:
-                common.GUARD.release(held)
+                common.GUARD.forfeit(held)
                 raise
             common.GUARD.charge(str(model), out.usage, reserved=held)
             last[:] = [out]
