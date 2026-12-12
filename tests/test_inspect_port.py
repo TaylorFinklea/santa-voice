@@ -423,7 +423,7 @@ RAWS_GIFT = ["Ho ho! A roaring robot? What color?", f"{GIFT} Do you like snow?"]
 def _reset_budget_and_guard():
     yield
     sol.set_budget(10_000)
-    common.set_guard(10.0, None)
+    common.set_guard(0.0, None)
 
 
 @pytest.mark.parametrize("sc,raws", EQUIVALENCE_CASES, ids=EQUIVALENCE_IDS)
