@@ -1119,3 +1119,40 @@ def test_load_rejudge_refuses_non_judge_rows(tmp_path):
     f.write_text(json.dumps({"complete": True, "verdicts": [["s", 0, 0, "says_something", True, ""]], "baseline": {}}))
     with pytest.raises(ValueError, match="judge"):
         cmp.load_rejudge(str(f))
+
+
+# ---- offline guard for every test in this file ----
+@pytest.fixture(autouse=True)
+def _never_online(monkeypatch):
+    """No test here may read the Keychain or reach Anthropic: no key, no token, and a dead local base URL."""
+    import keyring
+    monkeypatch.setattr(run, "keychain_key", lambda: pytest.fail("tests must not read the Keychain"))
+    monkeypatch.setattr(keyring, "get_password", lambda *a, **k: pytest.fail("tests must not read the Keychain"))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+
+
+def test_offline_guard_stops_a_real_run(monkeypatch):
+    """The 2026-12-12 slip: a runner test that got past its checks started a real santa_live eval."""
+    with pytest.raises(BaseException) as e:
+        run.main(["live", "--sample-id", "gift_ask", "--epochs", "1"])
+    assert "Keychain" in str(e.value)
+    assert os.environ["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9"
+
+
+def test_offline_guard_blocks_keyring_itself():
+    import keyring
+    with pytest.raises(BaseException, match="Keychain"):
+        keyring.get_password(ev.server.KEYCHAIN_SERVICE, "anthropic")
+
+
+def test_runner_builds_fresh_model_clients(monkeypatch, tmp_path):
+    calls = fake_runner(monkeypatch, tmp_path)
+    seen = []
+    import inspect_ai.model as im
+    real = im.get_model
+    monkeypatch.setattr(im, "get_model", lambda *a, **k: seen.append(k.get("memoize")) or real(*a, **k))
+    with pytest.raises(SystemExit):
+        run.main(["live"])
+    assert calls and seen == [False, False]  # a cached client could bypass the test's dead base URL

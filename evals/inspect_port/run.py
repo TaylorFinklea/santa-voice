@@ -57,8 +57,8 @@ def main(argv: list[str] | None = None) -> None:
 
     from inspect_ai import eval as inspect_eval
     from inspect_ai.model import get_model
-    santa = get_model(f"anthropic/{server.API_MODEL}", **common.MODEL_ARGS)
-    grader = get_model(f"anthropic/{ev.JUDGE_MODEL}", **common.MODEL_ARGS)
+    santa = get_model(f"anthropic/{server.API_MODEL}", memoize=False, **common.MODEL_ARGS)
+    grader = get_model(f"anthropic/{ev.JUDGE_MODEL}", memoize=False, **common.MODEL_ARGS)
     extra = {k: v for k, v in {"sample_id": args.sample_id, "epochs": args.epochs, "limit": args.limit}.items() if v is not None}
     try:
         log = inspect_eval(task, model=santa, model_roles={"grader": grader}, log_dir=LOG_DIR,
