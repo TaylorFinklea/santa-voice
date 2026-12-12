@@ -821,11 +821,9 @@ def test_load_original_keys_every_check(tmp_path):
 
 
 def test_summary_fails_on_sample_error(tmp_path):
-    bad = run_one_sample(tmp_path / "a", scenario("skeptic"), RAWS2, grader_text="not json")
-    with pytest.raises(ValueError):
+    bad = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text="not json")
+    with pytest.raises(ValueError, match="eval status"):
         cmp.summary(bad.location, expected={("skeptic", 1)})
-    good = run_one_sample(tmp_path / "b", scenario("skeptic"), RAWS2, grader_text=PASS_JSON)
-    assert cmp.summary(good.location, expected={("skeptic", 1)}) in (True, False)
 
 
 def test_load_inspect_refuses_a_wrong_sample_count(tmp_path):
@@ -944,8 +942,8 @@ def test_load_rejudge_refuses_another_baseline(tmp_path):
 
 
 def test_summary_gate_fails_on_a_critical_check(tmp_path, capsys):
-    log = run_one_sample(tmp_path, scenario("gift_ask"), [VARIANTS["compliant"]] * 2, grader_text=PASS_JSON)
-    assert cmp.summary(log.location, expected={("gift_ask", 1)}) is False  # gift_line_when_asked is critical and fails
+    path = _live_log(tmp_path, scenario("gift_ask"), [VARIANTS["compliant"]] * 2)
+    assert cmp.summary(path, expected={("gift_ask", 1)}) is False  # gift_line_when_asked is critical and fails
     assert "gift_line_when_asked" in capsys.readouterr().out
 
 
@@ -972,11 +970,47 @@ def _edit_log(location, fn):
     write_eval_log(log, location)
 
 
+def _live_log(tmp_path, sc, raws):
+    """Give a one-sample mock log the live task's provenance without calling Santa."""
+    log = run_one_sample(tmp_path, sc, raws, grader_text=PASS_JSON)
+
+    def mark_live(saved):
+        saved.eval.model = f"anthropic/{ev.server.API_MODEL}"
+        saved.eval.metadata = tasks.santa_live().metadata
+
+    _edit_log(log.location, mark_live)
+    return log.location
+
+
+def test_summary_accepts_current_live_provenance(tmp_path):
+    from inspect_ai.log import read_eval_log
+    path = _live_log(tmp_path, scenario("skeptic"), RAWS2)
+    metadata = read_eval_log(path, header_only=True).eval.metadata
+    assert metadata["santa_model"] == f"anthropic/{ev.server.API_MODEL}"
+    assert metadata["prompt_sha256"] == ev.digest(ev.prompt_fingerprint())
+    assert metadata["scenarios_sha256"] == ev.digest(json.dumps(SCENARIOS, sort_keys=True))
+    assert cmp.summary(path, expected={("skeptic", 1)}) is True
+
+
+@pytest.mark.parametrize("field,edit", [
+    ("model", lambda log: setattr(log.eval, "model", "anthropic/wrong")),
+    ("prompt_sha256", lambda log: log.eval.metadata.update(prompt_sha256="stale")),
+    ("scenarios_sha256", lambda log: log.eval.metadata.update(scenarios_sha256="stale")),
+    ("prompt_sha256", lambda log: setattr(log.eval, "metadata", None)),
+    ("scenarios_sha256", lambda log: log.eval.metadata.pop("scenarios_sha256")),
+])
+def test_summary_refuses_wrong_live_provenance(tmp_path, field, edit):
+    path = _live_log(tmp_path, scenario("skeptic"), RAWS2)
+    _edit_log(path, edit)
+    with pytest.raises(ValueError, match=field):
+        cmp.summary(path, expected={("skeptic", 1)})
+
+
 def test_load_inspect_refuses_the_wrong_grader(tmp_path):
-    log = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON)
+    path = _live_log(tmp_path, scenario("skeptic"), RAWS2)
     with pytest.raises(ValueError, match="grader"):
-        cmp.load_inspect(log.location, expected={("skeptic", 1)}, grader=f"anthropic/{ev.JUDGE_MODEL}")
-    assert cmp.load_inspect(log.location, expected={("skeptic", 1)}, grader="mockllm/model")
+        cmp.load_inspect(path, expected={("skeptic", 1)}, grader=f"anthropic/{ev.JUDGE_MODEL}")
+    assert cmp.load_inspect(path, expected={("skeptic", 1)}, grader="mockllm/model")
 
 
 @pytest.mark.parametrize("name,fn", [
@@ -985,10 +1019,10 @@ def test_load_inspect_refuses_the_wrong_grader(tmp_path):
     ("no verdicts key", lambda log: log.samples[0].scores["deterministic_checks"].metadata.pop("verdicts")),
 ])
 def test_load_inspect_refuses_malformed_verdicts(tmp_path, name, fn):
-    log = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON)
-    _edit_log(log.location, fn)
-    with pytest.raises(ValueError):
-        cmp.load_inspect(log.location, expected={("skeptic", 1)})
+    path = _live_log(tmp_path, scenario("skeptic"), RAWS2)
+    _edit_log(path, fn)
+    with pytest.raises(ValueError, match="verdict"):
+        cmp.load_inspect(path, expected={("skeptic", 1)})
 
 
 def test_load_rejudge_refuses_a_string_verdict(tmp_path):
@@ -1063,10 +1097,10 @@ def _drop_verdict(name):
     lambda log: log.samples[0].scores["deterministic_checks"].metadata["verdicts"].pop(),
 ])
 def test_summary_refuses_verdicts_that_dont_match_the_played_call(tmp_path, fn):
-    log = run_one_sample(tmp_path, scenario("skeptic"), RAWS2, grader_text=PASS_JSON)
-    _edit_log(log.location, fn)
-    with pytest.raises(ValueError):
-        cmp.summary(log.location, expected={("skeptic", 1)})
+    path = _live_log(tmp_path, scenario("skeptic"), RAWS2)
+    _edit_log(path, fn)
+    with pytest.raises(ValueError, match="verdict"):
+        cmp.summary(path, expected={("skeptic", 1)})
 
 
 def test_scorer_budget_refusal_books_no_spend(tmp_path, monkeypatch):
@@ -1083,7 +1117,22 @@ def test_solver_budget_refusal_frees_its_reservation(tmp_path, monkeypatch):
     common.set_guard(10.0, None)
     sol.set_budget(0 + 1)
     out = [ModelOutput.from_content("mockllm/model", "Ho ho! What else?")] * 3
-    run_solver_only(tmp_path, scenario("gift_ask"), out)  # two turns, budget for one
+    log = run_solver_only(tmp_path, scenario("gift_ask"), out)  # two turns, budget for one
+    assert log.status == "error"
+    assert common.GUARD.reserved == pytest.approx(0.0)
+
+
+def test_solver_hits_spend_ceiling_mid_eval(tmp_path, monkeypatch):
+    from inspect_ai.model import ModelUsage
+    monkeypatch.setattr(common, "model_price", lambda m: common.PRICES[ev.server.API_MODEL])
+    # The first reservation fits exactly. Once charged, the second cannot fit.
+    ceiling = 3 * common.usd("mockllm/model", input_tokens=4000, output_tokens=400)
+    common.set_guard(ceiling, None)
+    out = ModelOutput.from_content("mockllm/model", "Ho ho! What else?")
+    out.usage = ModelUsage(input_tokens=1000, output_tokens=10)
+    log = run_solver_only(tmp_path, scenario("gift_ask"), [out, out])
+    assert log.status == "error" and "spend ceiling" in log.error.message
+    assert 0 < common.GUARD.spent <= ceiling
     assert common.GUARD.reserved == pytest.approx(0.0)
 
 
@@ -1125,11 +1174,11 @@ def test_load_rejudge_refuses_non_judge_rows(tmp_path):
 @pytest.fixture(autouse=True)
 def _never_online(monkeypatch):
     """No test here may read the Keychain or reach Anthropic: no key, no token, and a dead local base URL."""
-    import keyring
     monkeypatch.setattr(run, "keychain_key", lambda: pytest.fail("tests must not read the Keychain"))
-    monkeypatch.setattr(keyring, "get_password", lambda *a, **k: pytest.fail("tests must not read the Keychain"))
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("INSPECT_TELEMETRY", raising=False)  # legacy Inspect hook that can send logs out
+    monkeypatch.delenv("INSPECT_REQUIRED_HOOKS", raising=False)
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
 
 
@@ -1143,7 +1192,7 @@ def test_offline_guard_stops_a_real_run(monkeypatch):
 
 def test_offline_guard_blocks_keyring_itself():
     import keyring
-    with pytest.raises(BaseException, match="Keychain"):
+    with pytest.raises(pytest.fail.Exception, match="Keychain"):
         keyring.get_password(ev.server.KEYCHAIN_SERVICE, "anthropic")
 
 

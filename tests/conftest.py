@@ -19,6 +19,7 @@ import server  # noqa: E402
 def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "MEMORY_DIR", str(tmp_path / "memory"))
     monkeypatch.setattr(server, "get_key", lambda name: None)
+    monkeypatch.setattr(server.keyring, "get_password", lambda *a, **k: pytest.fail("tests must not read the Keychain"))
     monkeypatch.setattr(server.keyring, "set_password", lambda *a: pytest.fail("tests must not write the Keychain"))
     server.state.update(active=False, history=[], tts={}, call_id=None, started=0, system="")
     yield

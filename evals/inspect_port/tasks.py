@@ -114,6 +114,12 @@ def check_results_file(path: str) -> dict:
     return data
 
 
+def live_metadata(scenarios: list[dict]) -> dict[str, str]:
+    return {"santa_model": f"anthropic/{server.API_MODEL}",
+            "prompt_sha256": ev.digest(ev.prompt_fingerprint()),
+            "scenarios_sha256": ev.digest(json.dumps(scenarios, sort_keys=True))}
+
+
 @task
 def santa_live(max_calls: int = 600) -> Task:
     scenarios = load_scenarios()
@@ -122,7 +128,7 @@ def santa_live(max_calls: int = 600) -> Task:
                                        for sc in scenarios]),
                 solver=solver.play_scenario(),
                 scorer=[scorers.deterministic_checks(), scorers.judge_checks()],
-                epochs=TRIALS, config=common.SANTA_CONFIG)
+                epochs=TRIALS, config=common.SANTA_CONFIG, metadata=live_metadata(scenarios))
 
 
 @task

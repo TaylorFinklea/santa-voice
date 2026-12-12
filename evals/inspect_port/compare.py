@@ -82,12 +82,20 @@ def _read_complete_log(log_path: str, expected: set[tuple[str, int]] | None, gra
     if grader is not None and _role_model(log, "grader") != grader:
         raise ValueError(f"{log_path}: graded by {_role_model(log, 'grader')}, not the grader {grader}")
     samples = log.samples or []
+    replay = any("#" in str(s.id) for s in samples)
     if expected is None:
-        expected = expected_samples("replay" if any("#" in str(s.id) for s in samples) else "live")
+        expected = expected_samples("replay" if replay else "live")
     got = [(str(s.id), s.epoch) for s in samples]
     if len(got) != len(set(got)) or set(got) != expected:
         raise ValueError(f"{log_path}: samples don't match a complete run ({len(got)} found, {len(expected)} expected; "
                          f"missing {sorted(expected - set(got))[:3]}, extra {sorted(set(got) - expected)[:3]})")
+    if not replay:
+        current = tasks.live_metadata(tasks.load_scenarios())
+        if log.eval.model != current["santa_model"]:
+            raise ValueError(f"{log_path}: model {log.eval.model} isn't {current['santa_model']}")
+        for field in ("prompt_sha256", "scenarios_sha256"):
+            if (log.eval.metadata or {}).get(field) != current[field]:
+                raise ValueError(f"{log_path}: {field} is missing or stale")
     for s in samples:
         where = f"{log_path}: sample {s.id} epoch {s.epoch}"
         if s.error or s.limit or getattr(s, "invalidation", None):
